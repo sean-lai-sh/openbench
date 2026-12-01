@@ -143,13 +143,52 @@ pinned OpenCode, recording proxy), and passes it to `evaluate`. `--live` needs
 when `OBENCH_SMOKE_COMPACTION` is set. The ADC token is checked before the
 first trial.
 
-A 2-trial smoke of one accepted proposal already in `ideation.jsonl` (the
-selection arm is two trials; the fresh baseline is the cell's
-`credit_baseline.json` row). `--max-usd-per-cell 6` is 1.5× two trials at the
-Opus per-trial estimate ($2):
+A 2-trial smoke is one accepted proposal and a 2-trial selection arm. Run it
+in a copy of the run directory, not in the scored run. The copy contains the
+parent `plan.json` (`evaluate` reads it), `credit_baseline.json`,
+`credit_baseline/`, and an `ideation.jsonl` with exactly one accepted
+proposal. Do not copy `ideation/` or any other accepted proposal. The CLI
+evaluates every accepted proposal in that file. A 2-trial arm left in the
+real run directory is resumed by the scored 30-trial run.
+
+The per-cell cap counts the cell's 30-trial baseline, so
+`--max-usd-per-cell` is that recorded baseline spend plus $6, not a flat 6.
+$6 is 1.5× two trials at the Opus per-trial estimate ($2): the room for this
+selection arm. Read the baseline spend from the trials under
+`credit_baseline/`. Sum `cost_usd` once per `trial_id` for that cell in every
+`trials.jsonl` there, including `credit_baseline/runs/` and
+`credit_baseline/history/`. The manifest's `cost_usd` is the published
+attempt only, and the pilot `trials.jsonl` at the run root is not counted.
+This smoke does not pass `--use-image-tag`.
 
 ```text
-python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> --n-trials 2 --max-usd-per-cell 6
+python3 - <<'PY'
+import json
+from pathlib import Path
+run = Path("<run dir>")
+model, task = "<model>", "<task>"
+seen = {}
+for path in sorted((run / "credit_baseline").rglob("trials.jsonl")):
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        trial_id = row.get("trial_id")
+        if not isinstance(trial_id, str) or trial_id in seen:
+            continue
+        if row.get("model") != model or row.get("task") != task:
+            continue
+        cost = row.get("cost_usd")
+        seen[trial_id] = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else 0.0
+baseline = round(sum(seen.values()), 6)
+print(baseline)                 # recorded baseline spend
+print(round(baseline + 6, 6))   # --max-usd-per-cell
+PY
+mkdir -p <smoke>
+cp <run dir>/plan.json <run dir>/credit_baseline.json <smoke>/
+cp -a <run dir>/credit_baseline <smoke>/credit_baseline
+# <smoke>/ideation.jsonl: exactly one accepted proposal for this cell
+python3 -m obench.reflection.ideation --run <smoke> --live --opencode <bin/<sha>/opencode> --n-trials 2 --max-usd-per-cell <baseline spend + 6>
 ```
 
 `--max-usd` is the total for the whole experiment: baseline, selection, and
