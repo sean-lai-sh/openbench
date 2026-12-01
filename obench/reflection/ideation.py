@@ -54,6 +54,14 @@ confirmation.
 Tables (in the run directory, separate from the trial and credit tables):
 ``ideation.jsonl`` (proposals) and ``ideation_results.jsonl`` (one row per
 evaluated proposal).
+
+    python3 -m obench.reflection.ideation --run <run dir> --fixture <passes.json>
+    python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode>
+
+``--fixture`` is the offline pass table. ``--live`` builds the ``CellExecutor``
+``python3 -m obench.reflection.runner --cell`` builds, the same constructor
+``credit_baseline --live`` uses, and passes it to ``evaluate``. Exactly one of
+the two is required. Smoke compaction stays off.
 """
 
 from __future__ import annotations
@@ -68,7 +76,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from obench.reflection import runner as rn
-from obench.reflection.credit_baseline import BaselineError, _check_fresh_image, fresh_baseline_row
+from obench.reflection.credit_baseline import BaselineError, _check_fresh_image, _live_executor, fresh_baseline_row
 from obench.reflection.credit_draw import drawn_picks
 from obench.reflection.credit_locator import MAX_SET_ASIDE, check_max_set_aside, read_trace
 from obench.reflection.patches import OPS, PATCH_SCHEMA, patch_id, validate_patch
@@ -1134,21 +1142,35 @@ class VertexClaudeIdeator:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Evaluate accepted proposals. The only executor is the offline ``--fixture`` table.
+    """Evaluate accepted proposals.
 
-    This command does not start a provider. ``--confirm`` and ``--confirm-k`` override ``--config``.
+    ``--fixture`` is the offline pass table and does not start a provider.
+    ``--live`` builds the ``CellExecutor`` ``runner --cell`` builds, via
+    ``credit_baseline._live_executor``, and passes it to ``evaluate``. Exactly
+    one of the two is required. ``--confirm`` and ``--confirm-k`` override
+    ``--config``.
     """
     import argparse
 
-    parser = argparse.ArgumentParser(description="Evaluate accepted ideation proposals (offline fixture only)")
+    parser = argparse.ArgumentParser(description="Evaluate accepted ideation proposals")
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--config", type=Path, help="IdeationConfig JSON (confirm: top|all, confirm_k)")
     parser.add_argument("--confirm", choices=list(CONFIRM_MODES), default=None,
                         help="which selection candidates to confirm (default all; overrides --config)")
     parser.add_argument("--confirm-k", type=int, default=None,
                         help="how many candidates confirm=top confirms per cell (default 1; overrides --config)")
-    parser.add_argument("--fixture", type=Path, required=True,
-                        help='offline pass table {"task|model": passes}. This command does not call a provider.')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fixture", type=Path,
+                      help='offline pass table {"task|model": passes}. Does not call a provider.')
+    mode.add_argument("--live", action="store_true",
+                      help="paid trials: the CellExecutor runner --cell builds (needs GOOGLE_CLOUD_PROJECT and --opencode)")
+    parser.add_argument("--opencode", type=Path, help="--live: the pinned OpenCode binary (bin/<sha>/opencode)")
+    parser.add_argument("--estimates", type=json.loads, default=None,
+                        help='--live: per-trial USD estimates, e.g. {"claude-opus-5-5": 2.0}')
+    parser.add_argument("--default-image", default="h1-env:1027-strace",
+                        help="--live: agent image for tasks that name none (openbench-tb-hard)")
+    parser.add_argument("--use-image-tag", action="store_true",
+                        help="--live: when a task.toml digest ref isn't on this host, run its docker_image_tag (recorded)")
     parser.add_argument("--n-trials", type=int, default=rn.N_TRIALS)
     parser.add_argument("--max-set-aside", type=int, default=MAX_SET_ASIDE)
     parser.add_argument("--max-usd", type=rn.positive_usd_arg, default=None,
@@ -1165,8 +1187,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg = resolve_config(args.config, args.confirm, args.confirm_k)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    raw = json.loads(args.fixture.read_text(encoding="utf-8"))
-    executor = rn.FixtureExecutor({tuple(k.split("|", 1)): int(v) for k, v in raw.items()})
+    if args.fixture is not None:
+        raw = json.loads(args.fixture.read_text(encoding="utf-8"))
+        executor = rn.FixtureExecutor({tuple(k.split("|", 1)): int(v) for k, v in raw.items()})
+    else:
+        executor = _live_executor(args)
     proposals = [row for row in rn.read_rows(args.run / "ideation.jsonl") if row.get("status") == "accepted"]
     proposals.sort(key=lambda row: (row.get("parent_trial_id") or "", row.get("index") is None,
                                     row.get("index") if isinstance(row.get("index"), int) else 0,

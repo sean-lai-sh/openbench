@@ -130,6 +130,26 @@ called.
 
 ```text
 python3 -m obench.reflection.ideation --run <run dir> --fixture passes.json [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--workers N]
+python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--workers N]
+```
+
+Exactly one of `--fixture` and `--live` is required. `--fixture` is the offline
+pass table and does not start a provider. `--live` builds a `CellExecutor`,
+the same executor `python3 -m obench.reflection.runner --cell` and
+`credit_baseline --live` build (one container of the recorded image per trial,
+pinned OpenCode, recording proxy), and passes it to `evaluate`. `--live` needs
+`GOOGLE_CLOUD_PROJECT` and `--opencode`. `--estimates`, `--default-image`, and
+`--use-image-tag` match `runner --cell`. Smoke compaction stays off, including
+when `OBENCH_SMOKE_COMPACTION` is set. The ADC token is checked before the
+first trial.
+
+A 2-trial smoke of one accepted proposal already in `ideation.jsonl` (the
+selection arm is two trials; the fresh baseline is the cell's
+`credit_baseline.json` row). `--max-usd-per-cell 6` is 1.5× two trials at the
+Opus per-trial estimate ($2):
+
+```text
+python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> --n-trials 2 --max-usd-per-cell 6
 ```
 
 `--max-usd` is the total for the whole experiment: baseline, selection, and
@@ -178,9 +198,8 @@ otherwise.
 `--config` is an `IdeationConfig` JSON object (`{"confirm": "top", "confirm_k": 3}`
 or `"all"`). `--confirm` and `--confirm-k` override the file. The default is
 `confirm=all` and `confirm_k=1`. `evaluate(..., confirm="top"|"all", confirm_k=1)`
-is the same setting. That command's only executor is the offline `--fixture`
-pass table. It does not start a provider. The command prints `confirm` and
-`confirm_k` with the run counts.
+is the same setting. The command prints `confirm` and `confirm_k` with the run
+counts.
 
 Every arm runs through the SEA-107 runner in `fixed_tasks` mode: exactly the
 parent's task (even a pool task), never a suite swap. Each arm, including the
