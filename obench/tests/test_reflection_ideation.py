@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import inspect
 import io
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch as mock_patch
 
@@ -19,7 +20,9 @@ from obench.hardsuite import config as hs_config
 from obench.reflection import ideation as idn
 from obench.reflection import patches as pt
 from obench.reflection import runner as rn
+from obench.reflection import vertex_models as vm
 from obench.reflection.wire_proxy import WireProxy
+from obench.tests.test_reflection_spend_cap import _ideation_run, _install_baseline, _proposal
 
 OPUS = "claude-opus-5-5"
 
@@ -1291,6 +1294,330 @@ class Estimate(unittest.TestCase):
         default = rn.ideation_estimate(rn.FixtureExecutor({}, cost_per_trial=unit), {OPUS: 3},
                                        confirm="top", cells={OPUS: 1})
         self.assertEqual((default["confirm_k"], default["confirmation_usd"]), (1, 1 * 1 * 2 * n * unit))
+
+
+TRIAL_FIELDS = ("runtime_ratio", "runtime_measured_s", "runtime_golden_s", "workers", "host_load")
+
+
+def _accept(run: Path, proposal: dict | None = None) -> dict:
+    proposal = proposal or _proposal()
+    with (run / "ideation.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(proposal) + "\n")
+    return proposal
+
+
+def _prior_trial(run: Path, cost: float, trial_id: str = "prior-trial") -> None:
+    path = run / "ideation" / "prior" / "trials.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "trial_id": trial_id, "model": OPUS, "task": "extract-elf", "cost_usd": cost,
+    }) + "\n", encoding="utf-8")
+
+
+def _offline_cell_executor(calls, order, built, *, passes=0, image_for=None):
+    """CellExecutor with the pin check and the host probe skipped. ``run_trial`` is the boundary."""
+    from obench.reflection import cell_executor as ce
+
+    real = ce.CellExecutor
+
+    class Offline(real):
+        def __post_init__(self):
+            order.append("executor")
+            built.append(self)
+            return None
+
+        def isolation_preflight(self):
+            return {"ok": True}
+
+        def run_trial(self, spec, run_dir):
+            order.append("trial")
+            calls.append(spec)
+            trace = f"{spec.trial_dir}/trace.jsonl"
+            path = Path(run_dir) / trace
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{"step": 1}\n', encoding="utf-8")
+            image = dict(spec.recorded_image or {})
+            if image_for is not None:
+                image = image_for(spec, image)
+            return rn.TrialResult(
+                status="completed", passed=spec.trial_index < passes, checker_exit=0 if spec.trial_index < passes else 1,
+                steps=1, cost_usd=self.estimate_cost_usd(spec.model), trace=trace, image=image,
+                runtime_measured_s=0.830, runtime_golden_s=0.736, runtime_ratio=0.830 / 0.736)
+
+    return ce, Offline, real
+
+
+class LiveSelectConfirm(unittest.TestCase):
+    """``--live`` is the CellExecutor ``credit_baseline --live`` builds. The arm path is unchanged."""
+
+    def setUp(self):
+        patcher = mock_patch.dict(os.environ, {hs_config.CUTOFF_ENV: ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _argv(self, *extra):
+        return ["--run", "run", *extra]
+
+    def test_cli_rejects_neither_and_both_executor_flags(self):
+        cases = (
+            self._argv(),
+            self._argv("--fixture", "passes.json", "--live"),
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                    idn.main(argv)
+                code = caught.exception.code
+                self.assertIsInstance(code, int)
+                self.assertNotEqual(code, 0)
+                self.assertTrue(err.getvalue().strip())
+
+    def _run_live(self, run, argv, *, passes=0, image_for=None, token=None):
+        from obench.reflection import cell_executor as ce
+
+        calls, order, built, ledgers = [], [], [], []
+        _, offline, real = _offline_cell_executor(calls, order, built, passes=passes, image_for=image_for)
+
+        class Counting(rn.SpendLedger):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                ledgers.append(self)
+
+        def checked():
+            order.append("token")
+            if token is not None:
+                return token()
+            return "tok"
+
+        self._live_calls, self._live_order = calls, order
+        buf = io.StringIO()
+        with mock_patch.object(ce, "CellExecutor", offline), \
+                mock_patch.object(rn, "SpendLedger", Counting), \
+                mock_patch("thesis.ab.vertex_anthropic_proxy.AdcToken", return_value=checked), \
+                mock_patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "proj", vm.SMOKE_COMPACTION_ENV: "1"}), \
+                redirect_stdout(buf):
+            code = idn.main(argv)
+        return {"code": code, "out": buf.getvalue(), "calls": calls, "order": order, "built": built,
+                "ledgers": ledgers, "real": real}
+
+    def test_live_arm_writes_the_same_trial_fields_as_a_fixture_arm(self):
+        fix_run = _ideation_run()
+        _install_baseline(fix_run, completed=2)
+        _prior_trial(fix_run, 0.5)
+        _accept(fix_run)
+        fixture = fix_run / "passes.json"
+        fixture.write_text(json.dumps({f"extract-elf|{OPUS}": 0}), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(idn.main([
+                "--run", str(fix_run), "--fixture", str(fixture), "--n-trials", "2",
+                "--workers", "1", "--max-usd-per-cell", "100",
+            ]), 0)
+        fix_result = rn.read_rows(fix_run / "ideation_results.jsonl")[0]
+        fix_trials = rn.read_rows(fix_run / fix_result["selection_run_dir"] / "trials.jsonl")
+
+        live_run = _ideation_run()
+        _install_baseline(live_run, completed=2)
+        _prior_trial(live_run, 0.5)
+        _accept(live_run)
+        opencode = live_run / "bin" / "sha" / "opencode"
+        seen = self._run_live(live_run, [
+            "--run", str(live_run), "--live", "--opencode", str(opencode),
+            "--n-trials", "2", "--workers", "1", "--max-usd-per-cell", "100",
+            "--estimates", json.dumps({OPUS: 2.0}),
+        ])
+        self.assertEqual(seen["code"], 0)
+        self.assertEqual(seen["order"][:2], ["token", "executor"])
+        self.assertLess(seen["order"].index("token"), seen["order"].index("trial"))
+        self.assertEqual(len(seen["ledgers"]), 1)
+        self.assertIn("prior-trial", seen["ledgers"][0]._cost)
+        self.assertEqual(seen["ledgers"][0].spent_total(), 4.5)  # 0.5 seeded once, plus two $2 trials
+        executor = seen["built"][0]
+        self.assertIsInstance(executor, seen["real"])
+        self.assertEqual(type(executor).__name__, "Offline")
+        self.assertIs(executor.smoke_compaction, False)
+        self.assertEqual(executor.opencode, opencode)
+        self.assertEqual(executor.project, "proj")
+        self.assertEqual(executor.default_image, "h1-env:1027-strace")
+        self.assertIs(executor.use_image_tag, False)
+        self.assertEqual(executor.estimates_usd[OPUS], 2.0)
+        image = json.loads((live_run / "credit_baseline.json").read_text(encoding="utf-8"))[f"{OPUS}/extract-elf"]["image"]
+        self.assertEqual(len(seen["calls"]), 2)
+        for spec in seen["calls"]:
+            self.assertEqual(spec.recorded_image["ref"], image["ref"])
+            self.assertEqual(spec.recorded_image["id"], image["id"])
+        live_result = rn.read_rows(live_run / "ideation_results.jsonl")[0]
+        live_trials = rn.read_rows(live_run / live_result["selection_run_dir"] / "trials.jsonl")
+        self.assertEqual(len(fix_trials), 2)
+        self.assertEqual(len(live_trials), 2)
+        field_set = set(fix_trials[0])
+        for trial in (*fix_trials, *live_trials):
+            self.assertEqual(set(trial), field_set)
+            for key in TRIAL_FIELDS:
+                self.assertIn(key, trial)
+            self.assertEqual(trial["workers"], 1)
+            self.assertEqual(set(trial["host_load"]), {"start", "end", "cpus"})
+        for trial in fix_trials:
+            self.assertIsNone(trial["runtime_measured_s"])
+            self.assertIsNone(trial["runtime_golden_s"])
+            self.assertIsNone(trial["runtime_ratio"])
+        for trial in live_trials:
+            self.assertEqual(trial["runtime_measured_s"], 0.830)
+            self.assertEqual(trial["runtime_golden_s"], 0.736)
+            self.assertAlmostEqual(trial["runtime_ratio"], 0.830 / 0.736)
+            self.assertEqual(trial["image_ref"], image["ref"])
+            self.assertEqual(trial["image_id"], image["id"])
+        plan = json.loads((live_run / live_result["selection_run_dir"] / "plan.json").read_text(encoding="utf-8"))
+        self.assertFalse(plan["config"]["smoke_compaction"])
+        self.assertFalse(plan["smoke_compaction"]["enabled"])
+        self.assertEqual(plan["config"]["recorded_image"]["ref"], image["ref"])
+        self.assertEqual(plan["workers"], 1)
+        self.assertTrue(plan["arm_lock"]["acquired"])
+        self.assertIn("arm.lock", plan["arm_lock"]["path"])
+        self.assertEqual(plan["max_usd_per_cell"], 100.0)
+        self.assertIsNone(plan["max_usd"])
+        self.assertIsNone(json.loads(seen["out"])["stop_reason"])
+
+    def test_live_refuses_a_trial_that_reports_a_different_image(self):
+        run = _ideation_run()
+        _accept(run)
+        opencode = run / "bin" / "sha" / "opencode"
+
+        def other(_spec, _image):
+            return {"ref": "other:image", "id": "sha256:" + "ff" * 32, "matches_pin": True}
+
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            self._run_live(run, [
+                "--run", str(run), "--live", "--opencode", str(opencode), "--n-trials", "1",
+            ], image_for=other)
+        self.assertIn("refusing to re-pin", str(caught.exception))
+        self.assertFalse((run / "ideation_results.jsonl").is_file())
+        written = [path for path in (run / "ideation").rglob("trials.jsonl")]
+        self.assertTrue(written)
+        self.assertEqual({row["image_ref"] for path in written for row in rn.read_rows(path)}, {"other:image"})
+
+    def test_live_prior_spend_stops_selection_before_decide(self):
+        run = _ideation_run()
+        _prior_trial(run, 2.0)
+        _accept(run)
+        opencode = run / "bin" / "sha" / "opencode"
+        with mock_patch.object(idn, "decide", wraps=idn.decide) as decide:
+            seen = self._run_live(run, [
+                "--run", str(run), "--live", "--opencode", str(opencode),
+                "--n-trials", "2", "--max-usd-per-cell", "3",
+                "--estimates", json.dumps({OPUS: 2.0}),
+            ])
+        decide.assert_not_called()
+        self.assertEqual(seen["code"], 0)
+        self.assertEqual(seen["calls"], [])
+        self.assertEqual(len(seen["ledgers"]), 1)
+        self.assertEqual(seen["ledgers"][0].spent_total(), 2.0)
+        self.assertEqual(seen["order"][:2], ["token", "executor"])
+        self.assertNotIn("trial", seen["order"])
+        row = rn.read_rows(run / "ideation_results.jsonl")[0]
+        self.assertTrue(row["stopped_by_cap"])
+        self.assertIsNone(row["candidate"])
+        self.assertIsNot(row["candidate"], False)
+        self.assertIsNone(row["alpha"])
+        self.assertEqual(row["stop_reason"], "max_usd_per_cell")
+        self.assertEqual(row["trials_completed"], 0)
+        summary = json.loads(seen["out"])
+        self.assertEqual(summary["stop_reason"], "max_usd_per_cell")
+
+    def test_live_restart_counts_the_earlier_arm_toward_max_usd(self):
+        run = _ideation_run()
+        _install_baseline(run, completed=2)
+        first = _accept(run)
+        opencode = run / "bin" / "sha" / "opencode"
+        first_seen = self._run_live(run, [
+            "--run", str(run), "--live", "--opencode", str(opencode),
+            "--n-trials", "2", "--max-usd", "100",
+            "--estimates", json.dumps({OPUS: 2.0}),
+        ])
+        self.assertEqual(first_seen["code"], 0)
+        self.assertEqual(len(first_seen["calls"]), 2)
+        self.assertEqual(first_seen["ledgers"][0].spent_total(), 4.0)
+        second_patch = {"schema": pt.PATCH_SCHEMA, "ops": [{"op": "system_append", "text": "restart"}]}
+        second = dict(first, proposal_id=pt.patch_id(second_patch), patch=second_patch, index=1)
+        (run / "ideation.jsonl").write_text(json.dumps(second) + "\n", encoding="utf-8")
+        with mock_patch.object(idn, "decide", wraps=idn.decide) as decide:
+            seen = self._run_live(run, [
+                "--run", str(run), "--live", "--opencode", str(opencode),
+                "--n-trials", "2", "--max-usd", "5",
+                "--estimates", json.dumps({OPUS: 2.0}),
+            ])
+        decide.assert_not_called()
+        self.assertEqual(seen["code"], 0)
+        self.assertEqual(seen["calls"], [])
+        self.assertEqual(len(seen["ledgers"]), 1)
+        self.assertEqual(seen["ledgers"][0].spent_total(), 4.0)
+        stopped = [row for row in rn.read_rows(run / "ideation_results.jsonl")
+                   if row["proposal_id"] == second["proposal_id"]]
+        self.assertEqual(len(stopped), 1)
+        self.assertTrue(stopped[0]["stopped_by_cap"])
+        self.assertIsNone(stopped[0]["candidate"])
+        self.assertEqual(stopped[0]["stop_reason"], "max_usd")
+        self.assertEqual(json.loads(seen["out"])["stop_reason"], "max_usd")
+
+    def test_live_confirmation_stopped_partway_stays_unconfirmed(self):
+        run = _ideation_run()
+        _install_baseline(run, completed=2)
+        proposal = _accept(run)
+        opencode = run / "bin" / "sha" / "opencode"
+        with mock_patch.object(idn, "decide", wraps=idn.decide) as decide:
+            seen = self._run_live(run, [
+                "--run", str(run), "--live", "--opencode", str(opencode),
+                "--n-trials", "2", "--max-usd-per-cell", "6",
+                "--estimates", json.dumps({OPUS: 2.0}),
+            ], passes=2)
+        self.assertEqual(seen["code"], 0)
+        self.assertEqual(decide.call_count, 1)
+        self.assertEqual(len(seen["calls"]), 3)  # two selection trials, then one confirmation trial
+        row = rn.read_rows(run / "ideation_results.jsonl")[0]
+        self.assertTrue(row["candidate"])
+        self.assertIsNone(row["confirmed"])
+        self.assertIsNone(row["success"])
+        self.assertTrue(row["stopped_by_cap"])
+        self.assertEqual(row["trials_completed"], 1)
+        self.assertEqual(row["stop_reason"], "max_usd_per_cell")
+        self.assertFalse((run / "ideation" / proposal["proposal_id"] / "confirm-baseline").exists())
+
+    def test_live_refuses_when_the_host_arm_lock_is_held(self):
+        run = _ideation_run()
+        _accept(run)
+        opencode = run / "bin" / "sha" / "opencode"
+        rn.ARM_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        handle = rn.ARM_LOCK_PATH.open("a+")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(SystemExit) as caught:
+                self._run_live(run, [
+                    "--run", str(run), "--live", "--opencode", str(opencode), "--n-trials", "1",
+                ])
+            self.assertIn("refusing to start a second arm", str(caught.exception))
+            self.assertEqual(self._live_calls, [])
+            self.assertEqual(self._live_order[:2], ["token", "executor"])
+            self.assertNotIn("trial", self._live_order)
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+    def test_a_missing_token_is_raised_before_any_trial(self):
+        run = _ideation_run()
+        _accept(run)
+        opencode = run / "bin" / "sha" / "opencode"
+
+        def boom():
+            raise RuntimeError("adc missing")
+
+        with self.assertRaisesRegex(RuntimeError, "adc missing"):
+            self._run_live(run, [
+                "--run", str(run), "--live", "--opencode", str(opencode), "--n-trials", "1",
+            ], token=boom)
+        self.assertEqual(self._live_calls, [])
+        self.assertEqual(self._live_order, ["token"])
+        self.assertNotIn("trial", self._live_order)
 
 
 if __name__ == "__main__":
