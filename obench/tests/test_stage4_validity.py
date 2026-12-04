@@ -101,7 +101,7 @@ class Signature400Fixtures(unittest.TestCase):
             self.assertEqual(verdict.invalid_reason, "thinking_signature")
             self.assertNotIn("schema_reject", verdict.invalid_reasons)
             self.assertNotIn("model_mismatch", verdict.invalid_reasons)
-            self.assertNotIn("model_unrecorded", verdict.invalid_reasons)
+            self.assertIn("model_unrecorded", verdict.invalid_reasons)
             self.assertEqual(verdict.kind, "invalid")
             self.assertFalse(verdict.pooled)
             self.assertFalse(verdict.scored_as_loss)
@@ -257,14 +257,21 @@ class ModelMatch(unittest.TestCase):
         )]))
         self.assertEqual(verdict.kind, "ok")
 
-    def test_old_ledger_without_requested_model_is_not_unrecorded(self):
-        verdict = classify_cell(_cell(records=[{
+    def test_absent_requested_model_key_is_unrecorded(self):
+        """A missing requested_model key is the same as a blank one."""
+        absent = classify_cell(_cell(records=[{
             "record_type": "request",
             "status": 200,
             "upstream_model": "claude-sonnet-5-5",
         }]))
-        self.assertEqual(verdict.kind, "ok")
-        self.assertIsNone(verdict.invalid_reason)
+        blank = classify_cell(_cell(records=[_ok(
+            requested_model="",
+            upstream_model="claude-sonnet-5-5",
+        )]))
+        self.assertEqual(absent.invalid_reason, "model_unrecorded")
+        self.assertEqual(absent.invalid_reasons, ("model_unrecorded",))
+        self.assertEqual(blank.invalid_reason, absent.invalid_reason)
+        self.assertEqual(blank.invalid_reasons, absent.invalid_reasons)
 
     def test_require_model_match_can_be_turned_off(self):
         verdict = classify_cell(_cell(

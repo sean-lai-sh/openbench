@@ -625,9 +625,10 @@ def _cell_invalid_reasons(cell: dict, records: list[dict]) -> tuple[str, ...]:
         protocol = _protocol_reason(record)
         if protocol:
             reasons.add(protocol)
-            continue
         # A 5xx, a stream break, or an account/limit status is infra. It is
-        # not also a model-match failure.
+        # not also a model-match failure. A protocol 4xx is still checked:
+        # a missing requested id is model_unrecorded, and the priority list
+        # decides which reason is recorded.
         if _infra_reason(record) is not None:
             continue
         if require_match:
@@ -736,21 +737,16 @@ def _stream_broke(record: dict) -> bool:
 def _model_reason(record: dict) -> str | None:
     """Model-match check for one proxy request.
 
-    ``model_mismatch`` requires both ids. ``model_unrecorded`` fires when
-    ``requested_model`` is present but blank, or when ``upstream_model`` is
-    missing. A ledger that never had a ``requested_model`` key (the H2
-    3052 files) is not ``model_unrecorded``: that schema did not record
-    the requested id.
+    Same rule as ``thesis.ab.run_ab.model_match_reasons``. A missing
+    requested id or a missing upstream id is ``model_unrecorded``. An
+    absent ``requested_model`` key is the same as a blank value. Both ids
+    must be present before a difference is ``model_mismatch``.
     """
-    has_requested = "requested_model" in record
-    requested = _model_id(record.get("requested_model")) if has_requested else None
-    has_upstream = "upstream_model" in record
-    upstream = _model_id(record.get("upstream_model")) if has_upstream else None
-    if has_requested and requested is None:
+    requested = _model_id(record.get("requested_model"))
+    upstream = _model_id(record.get("upstream_model"))
+    if requested is None or upstream is None:
         return "model_unrecorded"
-    if not has_upstream or upstream is None:
-        return "model_unrecorded"
-    if has_requested and requested != upstream:
+    if requested != upstream:
         return "model_mismatch"
     return None
 
