@@ -224,18 +224,18 @@ class SpendAndLimits(unittest.TestCase):
         self.assertIn("not available", text)  # null estimate, fisher p, agreement, corewars
         self.assertIn("near-0", text)
 
-    def test_finished_alternative_that_beat_baseline_stays_yes_when_baseline_arm_is_capped(self):
-        """Alt finished N and beat the baseline; confirmation-baseline stopped by the cap.
+    def test_capped_confirmation_baseline_is_unresolved_even_if_the_alternative_beat(self):
+        """Alt 18/30 finished; confirmation baseline stopped at 8 of 12.
 
-        ``stopped_by_cap`` must not force unresolved once the alternative has
-        finished N and ``confirmation_beats_baseline`` is true.
+        Either arm short of N is unresolved. ``confirmation_beats_baseline``
+        does not override that. A row that did finish both arms is still yes.
         """
         run = Path(tempfile.mkdtemp())
         (run / "credit_baseline.json").write_text(json.dumps({
             "m/task": {"passes": 10, "completed": 30, "n_trials": 30, "set_aside": 0, "workers": 1,
                        "baseline_commit": "abc", "image": {"id": "sha256:z"}, "image_matches_pin": True},
         }), encoding="utf-8")
-        finished = {
+        capped = {
             "model": "m", "task": "task", "parent_trial_id": "beat", "proposal_id": "patch-beat",
             "alternative_index": 0, "draw_order": 1, "n_trials": 30, "candidate": True,
             "confirm_skipped": None, "stopped_by_cap": True, "confirmed": None,
@@ -245,24 +245,28 @@ class SpendAndLimits(unittest.TestCase):
             "confirmation_beats_baseline": True, "confirmation_complete": False,
             "confirmation_fisher_p": None,
         }
-        short = {
-            "model": "m", "task": "task", "parent_trial_id": "short", "proposal_id": "patch-short",
+        both = {
+            "model": "m", "task": "task", "parent_trial_id": "done", "proposal_id": "patch-done",
             "alternative_index": 0, "draw_order": 2, "n_trials": 30, "candidate": True,
-            "confirm_skipped": None, "stopped_by_cap": True, "confirmed": None,
-            "confirmation_alt_passes": 1, "confirmation_alt_completed": 4,
-            "confirmation_baseline_completed": None, "confirmation_complete": False,
+            "confirm_skipped": None, "stopped_by_cap": True, "confirmed": True,
+            "confirmation_alt_passes": 20, "confirmation_alt_completed": 30,
+            "confirmation_baseline_passes": 10, "confirmation_baseline_completed": 30,
+            "confirmation_beats_baseline": True, "confirmation_complete": True,
         }
-        _write_jsonl(run / "ideation_results.jsonl", [finished, short])
+        _write_jsonl(run / "ideation_results.jsonl", [capped, both])
         doc = report.assemble(run)
         by_parent = {row["parent_trial_id"]: row["confirmed"] for row in doc["table1"]}
-        self.assertEqual(by_parent["beat"], "yes")
-        self.assertEqual(by_parent["short"], "unresolved")
-        self.assertEqual(report._confirmed_text(finished), "yes")
+        self.assertEqual(by_parent["beat"], "unresolved")
+        self.assertEqual(by_parent["done"], "yes")
+        self.assertEqual(report._confirmed_text(capped), "unresolved")
         self.assertEqual(doc["confirmed"], 1)
         self.assertEqual(doc["unresolved"], 1)
+        self.assertEqual(doc["confirmation_candidates"], 2)
         self.assertEqual(doc["wilson_n"], 1)
-        low, high = doc["wilson"]
-        self.assertEqual((low, high), wilson_ci(1, 1))
+        text = report.render(doc)
+        self.assertIn("1 confirmed out of 2, unresolved 1", text)
+        self.assertIn("computed over resolved rows only, n=1", text)
+        self.assertEqual(doc["wilson"], wilson_ci(1, 1))
 
     def test_near_30_baseline_skips_the_null_estimate(self):
         run = Path(tempfile.mkdtemp())

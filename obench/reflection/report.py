@@ -127,33 +127,23 @@ def _confirmation_finished(row: dict) -> bool:
 
 
 def _confirmed_text(row: dict) -> str:
-    """``yes`` / ``no`` when confirmation finished; ``unresolved`` only when it did not.
+    """``yes`` / ``no`` only when both confirmation arms finished N.
 
-    An arm stopped by the cap is unresolved only if that confirmation did not
-    finish N on both arms. A confirmation alternative that finished N and beat
-    the baseline stays ``yes`` even when ``stopped_by_cap`` is set because the
-    confirmation-baseline arm stopped.
+    If either arm stopped before N, the row is ``unresolved``. ``finished`` is
+    both completion counts equal to ``n_trials``, or ``confirmation_complete``.
+    A capped confirmation-baseline arm is unresolved even when the alternative
+    finished N and ``confirmation_beats_baseline`` is true.
     """
-    n = _passes(row.get("n_trials"))
-    alt_done = n is not None and _passes(row.get("confirmation_alt_completed")) == n
-    beat = row.get("confirmation_beats_baseline") is True or row.get("confirmed") is True
-    finished = _confirmation_finished(row)
-    # The alternative finished N and already beat the baseline recorded on the
-    # row. A later cap stop on the confirmation-baseline arm does not erase that.
-    if finished or (alt_done and beat):
-        if beat or (finished and row.get("confirmation_beats_baseline") is True):
-            return "yes"
-        if row.get("confirmed") is False or row.get("confirmation_beats_baseline") is False:
-            return "no"
-        alt_p = _passes(row.get("confirmation_alt_passes"))
-        base_p = _passes(row.get("confirmation_baseline_passes"))
-        if alt_p is not None and base_p is not None:
-            return "yes" if alt_p > base_p else "no"
-        return NA
-    if row.get("stopped_by_cap") or row.get("confirmation_complete") is False:
+    if not _confirmation_finished(row):
         return "unresolved"
-    if row.get("confirmed") is False:
+    if row.get("confirmed") is True or row.get("confirmation_beats_baseline") is True:
+        return "yes"
+    if row.get("confirmed") is False or row.get("confirmation_beats_baseline") is False:
         return "no"
+    alt_p = _passes(row.get("confirmation_alt_passes"))
+    base_p = _passes(row.get("confirmation_baseline_passes"))
+    if alt_p is not None and base_p is not None:
+        return "yes" if alt_p > base_p else "no"
     return NA
 
 
@@ -644,8 +634,9 @@ def _table(headers: list[str], rows: list[list]) -> str:
 def render(doc: dict) -> str:
     """Markdown for an ``assemble`` document."""
     confirmed = doc["confirmed"]
+    slots = doc["confirmation_candidates"]
     wilson_n = doc["wilson_n"]
-    rate = f"{confirmed} confirmed out of {wilson_n}" if doc["results_present"] else NA
+    rate = f"{confirmed} confirmed out of {slots}" if doc["results_present"] else NA
     if doc["wilson"][0] is None:
         wilson = NA
     else:
@@ -667,13 +658,11 @@ def render(doc: dict) -> str:
         "",
         "## Headline",
         "",
-        f"Confirmed candidates: {rate}. Wilson 95% CI {wilson}. Expected null count: {expected}.",
+        f"Confirmed candidates: {rate}, unresolved {doc['unresolved']}. "
+        f"Wilson 95% CI {wilson} (computed over resolved rows only, n={wilson_n}). "
+        f"Expected null count: {expected}.",
         "",
         f"confirm_skipped: not_top: {skipped_text}",
-        "",
-        f"Unresolved (confirmation did not finish N on both arms): {doc['unresolved']}.",
-        "",
-        "Unresolved rows are left out of the Wilson denominator.",
         "",
         f"Cells with >=1 confirmation: {cell_line}. Null rate: {cell_null}. Expected null count: {cell_null_count}.",
         "",

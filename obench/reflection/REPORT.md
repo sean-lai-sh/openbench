@@ -22,15 +22,13 @@ confirmation outcome, confirmation arm, or a cap stop while it was still a
 selection candidate). That is up to `confirm_k` per cell (3 in the SEA-110
 top-3 plan, 24 across 8 cells).
 
-`confirmed` is `yes` or `no` when the confirmation comparison finished, and
-`unresolved` only when it did not. `stopped_by_cap` by itself is not enough:
-an arm stopped by the cap is unresolved only when that confirmation did not
-finish N on both arms (`confirmation_complete`, or both
-`confirmation_alt_completed` and `confirmation_baseline_completed` equal
-`n_trials`). A confirmation alternative that finished N and beat the baseline
-stays `yes` even if the confirmation-baseline arm was stopped by the cap.
-Unresolved rows are left out of the Wilson denominator and counted on their
-own line.
+`confirmed` is `yes` or `no` only when the confirmation finished: both arms
+reached N, or `confirmation_complete` is true. If either confirmation arm
+stopped before N, the row is `unresolved`, including when the alternative
+finished N and `confirmation_beats_baseline` is true but the
+confirmation-baseline arm was capped. The headline counts every Table 1 slot
+(`confirmed out of` that count) and prints the unresolved count beside it.
+The Wilson interval uses resolved rows only and says so.
 
 Patch id is `proposal_id`, the content hash `patch_id` from `patches.py`.
 The duplicate-patch flag on a Table 1 row is `yes` when that id is on more
@@ -60,9 +58,9 @@ median of non-null `runtime_ratio` values on that same arm, and only then.
 
 ## Table 2 and the headline
 
-Wilson intervals use `obench.stats.wilson_ci` (95%). The confirmed rate is
-the number of `confirmed: yes` rows divided by the Table 1 rows that are
-not `unresolved`. Unresolved rows are printed as a separate count.
+Wilson intervals use `obench.stats.wilson_ci` (95%) over resolved Table 1
+rows only (not `unresolved`). The headline fraction still counts every
+Table 1 slot, with the unresolved count printed beside it.
 
 ### Expected null count
 
