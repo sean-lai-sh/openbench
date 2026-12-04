@@ -9,7 +9,15 @@ import unittest
 from pathlib import Path
 
 from thesis.slot_contract.apply import APPLIERS, applier_for
-from thesis.slot_contract.generate import CONTRACT_CSV, SMOKE, build_document, main, render
+from thesis.slot_contract.generate import (
+    AD1_STOCK_SUFFIX,
+    CONTRACT_CSV,
+    SC1_CSV,
+    SMOKE,
+    build_document,
+    main,
+    render,
+)
 from thesis.slot_contract.registry import (
     HarnessInfo,
     Registry,
@@ -75,6 +83,11 @@ def contract_rows():
         return list(csv.DictReader(handle))
 
 
+def sc1_rows():
+    with SC1_CSV.open(newline="") as handle:
+        return {(row["slot_id"], row["harness"]): row for row in csv.DictReader(handle)}
+
+
 class YamlSubset(unittest.TestCase):
     def test_round_trip_covers_quotes_colons_and_empty_lists(self):
         document = {
@@ -124,14 +137,41 @@ class RegistryLoad(unittest.TestCase):
     def test_parsed_yaml_matches_the_document(self):
         self.assertEqual(parse_yaml(render()), build_document())
 
-    def test_stock_payloads_match_the_csv(self):
+    def test_stock_payloads_follow_sc1_then_the_csv(self):
         registry = load_registry()
+        sc1 = sc1_rows()
         for slot, row in zip(registry.slots, contract_rows()):
             self.assertEqual(slot.feature, row["feature"])
             self.assertEqual(slot.classification, row["class"])
             self.assertEqual(slot.combinable_phase2, row["combinable_phase2"])
             for harness, column in STOCK_COLUMN.items():
-                self.assertEqual(slot.variant_for("default", harness).payload, row[column], slot.id)
+                payload = slot.variant_for("default", harness).payload
+                cited = sc1.get((slot.id, harness))
+                cited_value = (cited["stock_value"].strip() if cited else "")
+                if cited_value and cited_value != "-":
+                    self.assertTrue(
+                        payload == cited_value or payload.startswith(cited_value + "; "),
+                        (slot.id, harness, payload),
+                    )
+                else:
+                    self.assertEqual(payload, row[column], (slot.id, harness))
+        for (slot_id, harness), suffix in AD1_STOCK_SUFFIX.items():
+            payload = registry.slot(slot_id).variant_for("default", harness).payload
+            self.assertTrue(payload.endswith(suffix), payload)
+
+    def test_corrected_donor_payloads_drop_the_superseded_csv_text(self):
+        registry = load_registry()
+        truncation = registry.slot("output_truncation").variant_for("default", "codex").payload
+        self.assertIn("10,000 BYTES", truncation)
+        self.assertNotIn("10,000 tokens", truncation)
+        edit = registry.slot("edit_format").variant_for("default", "codex").payload
+        self.assertIn("edits via shell", edit)
+        self.assertNotIn("V4A-style", edit)
+        compaction = registry.slot("compaction").variant_for("default", "codex").payload
+        self.assertIn("model_context_window=200000", compaction)
+        sandbox = registry.slot("sandbox").variant_for("default", "zcode").payload
+        self.assertIn("AD1-zcode-sandbox", sandbox)
+        self.assertNotIn("not found in this pass", sandbox)
 
     def test_pins_and_ad1_fixes(self):
         registry = load_registry()
@@ -276,6 +316,16 @@ class GenomeValidator(unittest.TestCase):
             genome("pi", ctx_injection="default", output_truncation="opencode"),
             self.registry,
         )
+
+    def test_a_transplant_carries_the_corrected_donor_stock(self):
+        valid = validate_genome(genome("pi", output_truncation="codex"), self.registry)
+        payload = valid.assignments[0].variant.payload
+        self.assertIn("10,000 BYTES", payload)
+        self.assertNotIn("10,000 tokens", payload)
+        edit = validate_genome(genome("hermes", edit_format="codex"), self.registry)
+        edit_payload = edit.assignments[0].variant.payload
+        self.assertIn("edits via shell", edit_payload)
+        self.assertNotIn("V4A-style", edit_payload)
 
     def test_swappable_slot_cannot_take_another_harness_allele(self):
         # compaction is not transferable, so "Pi with OpenCode's compaction"

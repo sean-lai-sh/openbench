@@ -18,6 +18,14 @@ Closure policy (fail closed):
 * The Cleared list closes a named harness even when SC-1 has no row for it.
   Codex ``side_calls``, ``cache_breakpoints``, and ``read_caps`` close that way.
 
+Stock payloads start as the contract CSV cell. A per-harness SC-1
+``stock_value`` replaces that cell: the CSV is the pre-check text, and SC-1
+is the cited value. Codex output truncation is therefore 10,000 bytes, and
+Codex edits on Claude go through the shell. AD-1 then appends the baseline
+the fix makes part of stock (Codex ``model_context_window=200000``, ZCode's
+pinned sandbox). The ``harness=all`` row for ``tool_schema_size`` stays a
+PR3 measurement note and does not replace the per-harness cells.
+
 Ambiguities this policy had to pick:
 
 * ``step_cap`` is in the unqualified Cleared list, and the Unresolved section
@@ -189,6 +197,19 @@ SMOKE = {
     ),
 }
 
+# Appended after the SC-1 stock sentence. These are the AD-1 facts that
+# change the baseline beyond the citation itself.
+AD1_STOCK_SUFFIX = {
+    ("compaction", "codex"): "AD1-codex-ctx sets model_context_window=200000 as stock",
+    ("edit_format", "codex"): "AD1-codex-edit keeps shell-edit as stock; apply_patch is a swap variant",
+    ("output_truncation", "codex"): "AD1-codex-edit records this 10,000-byte cap",
+    ("sandbox", "zcode"): (
+        "AD1-zcode-sandbox pins the mode to container-level isolation with no "
+        "in-harness approval prompts (upstream headless -p defaults to yolo)"
+    ),
+    ("side_calls", "hermes"): "AD1-hermes-side keeps title generation on as stock",
+}
+
 TOGGLED_PAYLOAD = (
     "stub: within-harness non-default allele. The slot CSV records stock only; "
     "this id exists so a genome can name a non-default swappable assignment. "
@@ -267,6 +288,20 @@ def _index_sc1(rows: list[dict]) -> dict:
     return {"status": indexed, "row": detailed}
 
 
+def resolve_stock(slot_id: str, harness: str, csv_value: str, sc1_rows: dict) -> str:
+    """Cited SC-1 stock, then the AD-1 baseline, otherwise the contract CSV cell."""
+    row = sc1_rows.get((slot_id, harness))
+    payload = csv_value
+    if row is not None:
+        cited = (row.get("stock_value") or "").strip()
+        if cited and cited != "-":
+            payload = cited
+    suffix = AD1_STOCK_SUFFIX.get((slot_id, harness))
+    if suffix:
+        payload = f"{payload}; {suffix}"
+    return payload
+
+
 def _applies(slot_id: str, harness: str, sc1_rows: dict) -> str:
     row = sc1_rows.get((slot_id, harness)) or sc1_rows.get((slot_id, "all"))
     if row is None:
@@ -339,7 +374,10 @@ def build_document() -> dict:
         if classification in VARIABLE and slot_id not in KIND:
             raise RegistrySourceError(f"{slot_id} has no kind")
         opened = open_harnesses(slot_id, classification, row["needs_check"], sc1["status"])
-        stocks = {harness: row[STOCK_COLUMN[harness]] for harness in HARNESS_IDS}
+        stocks = {
+            harness: resolve_stock(slot_id, harness, row[STOCK_COLUMN[harness]], sc1["row"])
+            for harness in HARNESS_IDS
+        }
         slots.append({
             "id": slot_id,
             "row": int(row["row"]),
