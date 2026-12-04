@@ -186,6 +186,7 @@ class CandidateVerdict:
     invalid_cells: tuple[dict, ...] = ()
     infra_cells: tuple[dict, ...] = ()
     scored_cells: tuple[dict, ...] = ()
+    smoke_cells: tuple[dict, ...] = ()
     slots: tuple[dict, ...] = ()
     scored_as_loss: bool = False
     poolable: bool = False
@@ -200,6 +201,7 @@ class CandidateVerdict:
             "spend": self.spend,
             "invalid_reasons": list(self.invalid_reasons),
             "invalid_cells": list(self.invalid_cells),
+            "smoke_cells": list(self.smoke_cells),
             "slots": list(self.slots),
             "scored_as_loss": False,
             "poolable": self.poolable,
@@ -294,6 +296,10 @@ def classify_candidate(candidate: dict) -> CandidateVerdict:
     ``first_bad_cell`` is the earliest cell in that order with an invalid
     reason, and ``invalid_reason`` is that cell's highest-priority reason.
     Later cells are still discarded with it.
+
+    A passing smoke cell is evidence, not a scored observation. It stays
+    on ``smoke_cells`` with ``pooled`` false. Only ``role == "eval"``
+    cells enter ``scored_cells``. Smoke cost is still part of ``spend``.
     """
     if not isinstance(candidate, dict):
         raise ValidityError("candidate must be an object")
@@ -339,13 +345,28 @@ def classify_candidate(candidate: dict) -> CandidateVerdict:
             invalid_cells=kept,
             infra_cells=(),
             scored_cells=(),
+            smoke_cells=(),
             slots=slots,
             scored_as_loss=False,
             poolable=False,
             score=None,
         )
-    infra_cells = tuple(verdict.kept() for verdict in verdicts if verdict.kind == "infra")
-    scored_cells = tuple(verdict.kept() for verdict in verdicts if verdict.kind == "ok")
+    # Smoke is a fixed check, not an evaluation observation. It stays out of
+    # the scored pool and out of the eval infra pool. Its cost is already
+    # in ``spend``.
+    smoke_cells = tuple(
+        {**verdict.kept(), "pooled": False, "scored_as_loss": False}
+        for verdict in verdicts
+        if verdict.role == "smoke"
+    )
+    infra_cells = tuple(
+        verdict.kept() for verdict in verdicts
+        if verdict.kind == "infra" and verdict.role == "eval"
+    )
+    scored_cells = tuple(
+        verdict.kept() for verdict in verdicts
+        if verdict.kind == "ok" and verdict.role == "eval"
+    )
     return CandidateVerdict(
         genome_hash=genome_hash,
         invalid_reason=None,
@@ -355,6 +376,7 @@ def classify_candidate(candidate: dict) -> CandidateVerdict:
         invalid_cells=(),
         infra_cells=infra_cells,
         scored_cells=scored_cells,
+        smoke_cells=smoke_cells,
         slots=slots,
         scored_as_loss=False,
         poolable=True,
@@ -656,6 +678,7 @@ def _proxy_saw_no_traffic(cell: dict, records: list[dict]) -> bool:
         cell.get("ledger_present") is True
         or "proxy_records" in cell
         or "proxy_log" in cell
+        or "ledger_statuses" in cell
     )
     requests = [record for record in records if _is_request(record)]
     if supplied and not requests:

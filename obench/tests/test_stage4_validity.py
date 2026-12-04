@@ -392,6 +392,34 @@ class FailClosed(unittest.TestCase):
             provider_version_pin="2.0.25",
         )).invalid_reason)
 
+    def test_empty_ledger_is_no_traffic_for_both_forms(self):
+        from_records = classify_cell({"cell_id": "from-records", "proxy_records": []})
+        from_statuses = classify_cell({"cell_id": "from-statuses", "ledger_statuses": []})
+        self.assertEqual(from_records.invalid_reason, "proxy_no_traffic")
+        self.assertEqual(from_statuses.invalid_reason, "proxy_no_traffic")
+        self.assertFalse(from_records.pooled)
+        self.assertFalse(from_statuses.pooled)
+        self.assertEqual(from_records.kind, from_statuses.kind)
+
+    def test_passing_smoke_stays_out_of_the_scored_pool(self):
+        verdict = classify_candidate(_candidate(
+            smoke={
+                "cell_id": "smoke-1",
+                "smoke_pass": True,
+                "proxy_records": [_ok()],
+                "requests_cost_usd": "0.10",
+            },
+            cells=[_cell("eval-1", requests_cost_usd="0.25")],
+        ))
+        self.assertIsNone(verdict.invalid_reason)
+        self.assertEqual([row["cell_id"] for row in verdict.scored_cells], ["eval-1"])
+        self.assertTrue(all(row["role"] == "eval" for row in verdict.scored_cells))
+        self.assertEqual([row["cell_id"] for row in verdict.smoke_cells], ["smoke-1"])
+        self.assertEqual(verdict.smoke_cells[0]["role"], "smoke")
+        self.assertFalse(verdict.smoke_cells[0]["pooled"])
+        self.assertFalse(verdict.smoke_cells[0]["scored_as_loss"])
+        self.assertEqual(verdict.spend, "0.35")
+
     def test_unknown_variant_on_the_cell(self):
         verdict = classify_cell(_cell(variant_known=False))
         self.assertEqual(verdict.invalid_reason, "unknown_variant")
