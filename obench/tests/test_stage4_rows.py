@@ -23,11 +23,14 @@ from obench.stage4 import (
     consider_stage4_write,
     draw_split,
     host_class,
+    in_stage4,
+    is_scored_row,
     list_payload,
     load_hard_suite,
     split_sha256,
     verify_task_split,
 )
+from obench.suite_run import SuiteRunError, _results_jsonl, _seal_suite_run
 from thesis.ab import run_ab
 
 PINS = {
@@ -296,6 +299,30 @@ class RunnerWriteTests(EnvGuard):
             written = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(written["failure_class"], "infra")
         self.assertEqual(written["run_id"], "infra-1")
+        self.assertEqual(written["stage"], 4)
+        self.assertIs(written["scored"], False)
+        self.assertFalse(is_scored_row(written))
+        self.assertTrue(in_stage4(written, environ={}))
+
+    def test_append_keeps_gate_and_trace_exemptions(self):
+        cases = (
+            {"gate_cell": True},
+            {"strace_on": True},
+            {"scored": False},
+        )
+        for extra in cases:
+            with self.subTest(extra=extra):
+                row = {"stage": 4, "run_id": "exempt", **extra}
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "results.jsonl"
+                    self.assertTrue(append_row(str(path), row, host_class="mac-mini"))
+                    written = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(written["stage"], 4)
+                self.assertIs(written["scored"], False)
+                for key, value in extra.items():
+                    self.assertEqual(written[key], value)
+                self.assertFalse(is_scored_row(written))
+                self.assertTrue(in_stage4(written, environ={}))
 
     def test_stage_env_makes_append_guard_an_otherwise_plain_row(self):
         row = {field: None for field in ROW_FIELDS}
@@ -355,6 +382,46 @@ class RunnerWriteTests(EnvGuard):
         self.assertEqual(written["stage"], 4)
         self.assertIs(written["scored"], False)
         self.assertIsNone(written.get("vm_name"))
+
+    def test_suite_jsonl_matches_the_legacy_line_without_stage4(self):
+        row = {field: None for field in ROW_FIELDS}
+        row["run_id"] = "suite-plain"
+        payload = _results_jsonl([row])
+        expected = json.dumps(
+            {key: row.get(key) for key in ROW_FIELDS},
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ) + "\n"
+        self.assertEqual(payload.decode("utf-8"), expected)
+
+    def test_suite_seal_rejects_a_scored_stage4_row_before_any_file(self):
+        row = {field: None for field in ROW_FIELDS}
+        row["stage"] = 4
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SuiteRunError) as caught:
+                _seal_suite_run(None, (), [row], root / "manifest.json")
+            self.assertIn("missing GCP vm_name", str(caught.exception))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_suite_jsonl_obeys_the_stage_env_and_keeps_an_exemption(self):
+        plain = {field: None for field in ROW_FIELDS}
+        plain["run_id"] = "env-scored"
+        exempt = {field: None for field in ROW_FIELDS}
+        exempt["run_id"] = "env-gate"
+        exempt["gate_cell"] = True
+        with mock.patch.dict(os.environ, {"OBENCH_STAGE": "4"}):
+            with self.assertRaises(SuiteRunError) as caught:
+                _results_jsonl([plain])
+            self.assertIn("missing GCP vm_name", str(caught.exception))
+            payload = _results_jsonl([exempt])
+        written = json.loads(payload.decode("utf-8"))
+        self.assertEqual(written["stage"], 4)
+        self.assertIs(written["scored"], False)
+        self.assertIs(written["gate_cell"], True)
+        self.assertFalse(is_scored_row(written))
+        self.assertTrue(in_stage4(written, environ={}))
 
 
 class ScopeTests(unittest.TestCase):

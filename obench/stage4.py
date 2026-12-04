@@ -11,8 +11,10 @@ with ``scored`` false is not a scored row. A scored Stage 4 row is rejected
 unless it has a GCP ``vm_name`` and ``instance_id``, a passing load-proof,
 and ``image_digest`` / ``proxy_commit`` / ``runner_commit`` equal to the
 pins in ``data/stage4/row-pins.json``. A Mac mini host cannot write a
-scored row. Those pins are unset until a dated amendment fills them, so
-no scored row matches yet.
+scored row. The same check runs when a suite result is sealed, and a
+rejection leaves no results file and no run manifest. An unscored Stage 4
+row keeps ``stage``, ``scored``, and its gate or trace marker. Those pins
+are unset until a dated amendment fills them, so no scored row matches yet.
 
 The task split draws 4 held-out tasks with
 ``random.Random(20261103).sample(sorted(tasks), 4)`` from the nine
@@ -47,8 +49,10 @@ HELD_OUT_N = 4
 SEARCH_N = 5
 
 PIN_FIELDS = ("image_digest", "proxy_commit", "runner_commit")
-# Written on a scored Stage 4 row in addition to the legacy ROW_FIELDS.
-# image_digest, runner_commit, and the load-proof columns are already there.
+# Written on every Stage 4 row in addition to the legacy result columns.
+# image_digest, runner_commit, failure_class, and the load-proof columns are
+# already in that legacy list. gate_cell and strace_on are not, and dropping
+# them would make an exempt row look scored the next time it is read.
 SCORED_ROW_FIELDS = (
     "stage",
     "scored",
@@ -57,6 +61,8 @@ SCORED_ROW_FIELDS = (
     "proxy_commit",
     "anthropic_pin",
 )
+EXCLUSION_FIELDS = ("gate_cell", "strace_on")
+STAGE4_PERSISTED_FIELDS = SCORED_ROW_FIELDS + EXCLUSION_FIELDS
 
 _STAGE_VALUES = {"4", "stage4", "stage-4"}
 _STUDY_VALUES = {"stage4", "stage4-search"}
@@ -265,6 +271,26 @@ def consider_stage4_write(row, *, spec=None, host=None, pins=None, environ=None,
     if reasons:
         raise Stage4RowRejected("scored stage 4 row rejected: " + "; ".join(reasons))
     return Stage4Write(prepared, scored=True)
+
+
+def ordered_results_row(row, row_fields, *, spec=None, host=None, pins=None,
+                        environ=None, platform_name=None) -> dict:
+    """One results object. Non-Stage-4 rows stay on ``row_fields`` alone.
+
+    A Stage 4 row, scored or not, also keeps ``STAGE4_PERSISTED_FIELDS`` so
+    the exclusion decision is still visible after the line is read back.
+    A scored row that fails the guards raises ``Stage4RowRejected``.
+    """
+    decision = consider_stage4_write(
+        row, spec=spec, host=host, pins=pins, environ=environ,
+        platform_name=platform_name,
+    )
+    source = row if decision is None else decision.row
+    ordered = {key: source.get(key) for key in row_fields}
+    if decision is not None:
+        for key in STAGE4_PERSISTED_FIELDS:
+            ordered[key] = source.get(key)
+    return ordered
 
 
 def load_hard_suite(path=None) -> dict:

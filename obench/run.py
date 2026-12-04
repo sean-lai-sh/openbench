@@ -1637,18 +1637,14 @@ def append_row(results_path, row, *, reject_duplicate=False, stage4_pins=None,
 
     A scored Stage 4 row is rejected before the write when it lacks a GCP
     vm name and instance id, load-proof, or the stage pins, and a Mac mini
-    host cannot write one. Rows that are not scored Stage 4 rows keep the
-    ``ROW_FIELDS`` line they have always had.
+    host cannot write one. An unscored Stage 4 row keeps ``stage``,
+    ``scored``, and the gate/trace markers that made it unscored. Any other
+    row keeps the ``ROW_FIELDS`` line it has always had.
     """
-    from obench.stage4 import SCORED_ROW_FIELDS, consider_stage4_write
-    decision = consider_stage4_write(row, host=host_class, pins=stage4_pins)
-    if decision is not None and decision.scored:
-        source = decision.row
-        ordered = {key: source.get(key) for key in ROW_FIELDS}
-        for key in SCORED_ROW_FIELDS:
-            ordered[key] = source.get(key)
-    else:
-        ordered = {key: row.get(key) for key in ROW_FIELDS}
+    from obench.stage4 import ordered_results_row
+    ordered = ordered_results_row(
+        row, ROW_FIELDS, host=host_class, pins=stage4_pins,
+    )
     with results_file_lock(results_path):
         if reject_duplicate and ordered.get("run_id") in load_existing_run_ids(
                 results_path):
