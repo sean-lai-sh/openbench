@@ -22,9 +22,20 @@ confirmation outcome, confirmation arm, or a cap stop while it was still a
 selection candidate). That is up to `confirm_k` per cell (3 in the SEA-110
 top-3 plan, 24 across 8 cells).
 
-`confirmed` is `yes`, `no`, or `unresolved` when `stopped_by_cap` is set.
-Patch id is `proposal_id` (the patch hash). The duplicate-patch flag is `yes`
-when that id is on more than one accepted proposal in `ideation.jsonl`.
+`confirmed` is `yes` or `no` when the confirmation comparison finished, and
+`unresolved` only when it did not. `stopped_by_cap` by itself is not enough:
+an arm stopped by the cap is unresolved only when that confirmation did not
+finish N on both arms (`confirmation_complete`, or both
+`confirmation_alt_completed` and `confirmation_baseline_completed` equal
+`n_trials`). A confirmation alternative that finished N and beat the baseline
+stays `yes` even if the confirmation-baseline arm was stopped by the cap.
+Unresolved rows are left out of the Wilson denominator and counted on their
+own line.
+
+Patch id is `proposal_id`, the content hash `patch_id` from `patches.py`.
+The duplicate-patch flag on a Table 1 row is `yes` when that id is on more
+than one accepted proposal in `ideation.jsonl`. Table 2 flags a cell when
+its Table 1 rows contain fewer unique patch ids than rows.
 
 Rank is 1..k inside the cell, using the selection ordering in
 `ideation._candidate_rank` (more selection passes, then earlier draw order,
@@ -50,45 +61,41 @@ median of non-null `runtime_ratio` values on that same arm, and only then.
 ## Table 2 and the headline
 
 Wilson intervals use `obench.stats.wilson_ci` (95%). The confirmed rate is
-the number of `confirmed: yes` rows divided by the number of Table 1 rows.
-Unresolved cap stops stay in that denominator.
+the number of `confirmed: yes` rows divided by the Table 1 rows that are
+not `unresolved`. Unresolved rows are printed as a separate count.
 
-### Expected null count (provisional)
+### Expected null count
 
-**Needs the Researcher's confirmation.** `CREDIT_ASSIGNMENT.md` and
-`IDEATION.md` do not define a null count for confirmation.
-
-Assumption, used only so the column is explicit and replaceable: under the
-null that no alternative is real, a confirmation alternative and its new
-confirmation baseline are i.i.d. `Binomial(n, p)` draws. A candidate confirms
-only when the alternative has strictly more passes. For two i.i.d. discrete
-random variables,
+This is the Researcher's formula. The null is that the alternative is no
+better than the baseline, so both arms have the same pass probability `p`.
+p-hat for a cell is the fresh baseline's `passes / n_trials` (30 on the
+scored plan), from `credit_baseline.json`, or from the result row's
+`selection_baseline_passes` and `n_trials` when the manifest has no row.
 
 ```text
-q(n, p) = P(X > Y) = (1 - P(X = Y)) / 2
+q(p) = P(X > Y), X and Y independent Binomial(n, p); ties do not count
+     = (1 - P(X = Y)) / 2
 P(X = Y) = sum_{k=0}^{n} C(n, k)^2 p^{2k} (1-p)^{2(n-k)}
 ```
 
-The plug-in `p` is the fresh baseline pass rate,
-`passes / n_trials` from `credit_baseline.json` (the result row's
-`selection_baseline_passes` and `n_trials` when the manifest has no row).
-`n` is that `n_trials`. A baseline that did not finish `n` trials, or a
-non-numeric rate, leaves `q` as `not available`.
+- The expected null count across the confirmation slots is the sum of
+  `q(p-hat)` over Table 1 rows. Each slot uses its cell's p-hat.
+- A cell with `k` confirmation slots (`k` <= 3) has null probability of at
+  least one confirmation `1 - (1 - q)^k`. That is the Table 2 null rate.
+- The headline prints both the mean of those cell rates and their sum (the
+  expected number of cells with at least one confirmation).
 
-- One candidate's null contribution is `q`.
-- The headline expected null count is the sum of `q` over Table 1 rows.
-- A cell's expected null count is `m * q`, where `m` is how many Table 1
-  rows that cell has.
-- A cell's null rate is `1 - (1 - q)^m`: the probability the cell has at
-  least one confirmation if its `m` confirmation attempts are independent.
-  That independence is part of what needs confirmation.
-- The headline cell line always prints this null rate next to the observed
-  `cells with >= 1 confirmation` count. The expected number of such cells
-  is the sum of the per-cell null rates.
+Two caveats. Confirmation is a fresh sample, independent of selection. The
+`k` candidates in a cell are treated as independent unless they are duplicate
+patches. `proposal_id` is the content hash `patch_id` from `patches.py`.
+Table 2 sets `duplicate patches` to `yes` when unique patch ids are fewer
+than the cell's Table 1 rows.
 
-A fresh baseline with `passes <= 1` is reported as near `0/30`. The note
-lists each Table 1 alternative's confirmation pass count (absolute), not a
-rate. This threshold is also provisional.
+A fresh baseline near 0 (`passes <= 1`) or near 30 (`passes >= n_trials - 1`,
+so 29 or 30 when N is 30) does not use this estimate. The report gives each
+alternative's absolute confirmation pass count instead. Both thresholds are
+provisional. A baseline that did not finish `n` trials, or a non-numeric
+rate, leaves `q` as `not available`.
 
 ## Table 3
 

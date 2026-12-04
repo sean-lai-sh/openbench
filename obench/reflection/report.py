@@ -3,8 +3,8 @@
     python3 -m obench.reflection.report --run <run dir> [--out report.md]
 
 The report never writes inside the run directory. Missing inputs are the
-words ``not available``. The null-count formula is provisional: it is not
-defined in the credit-assignment or ideation docs, and REPORT.md says so.
+words ``not available``. The null count is the Researcher's formula
+(REPORT.md): q = P(X > Y) for i.i.d. binomial arms, summed over Table 1.
 """
 
 from __future__ import annotations
@@ -20,7 +20,9 @@ from obench.reflection import runner as rn
 from obench.stats import wilson_ci
 
 NA = "not available"
-NEAR_ZERO_PASSES = 1  # provisional: fresh baseline passes <= 1 counts as near 0/30
+# Provisional edges of the binomial null. Near 0: passes <= 1. Near 30:
+# passes >= n_trials - 1 (29 or 30 when n is 30). The estimate is not used there.
+NEAR_EDGE_PASSES = 1
 _B_UNUSABLE = frozenset({"empty_window", "empty_trace", "judge_error"})
 _ARM_LABELS = ("confirm-baseline", "confirm", "select")
 
@@ -110,11 +112,46 @@ def _yes_no(value) -> str:
     return NA
 
 
+def _confirmation_finished(row: dict) -> bool:
+    """True when both confirmation arms reached N, or ``confirmation_complete`` says so.
+
+    ``stopped_by_cap`` is not this check. A cap flag can sit on a row whose
+    comparison still finished.
+    """
+    if row.get("confirmation_complete") is True:
+        return True
+    n = _passes(row.get("n_trials"))
+    if n is None:
+        return False
+    return _passes(row.get("confirmation_alt_completed")) == n and _passes(row.get("confirmation_baseline_completed")) == n
+
+
 def _confirmed_text(row: dict) -> str:
-    if row.get("stopped_by_cap"):
+    """``yes`` / ``no`` when confirmation finished; ``unresolved`` only when it did not.
+
+    An arm stopped by the cap is unresolved only if that confirmation did not
+    finish N on both arms. A confirmation alternative that finished N and beat
+    the baseline stays ``yes`` even when ``stopped_by_cap`` is set because the
+    confirmation-baseline arm stopped.
+    """
+    n = _passes(row.get("n_trials"))
+    alt_done = n is not None and _passes(row.get("confirmation_alt_completed")) == n
+    beat = row.get("confirmation_beats_baseline") is True or row.get("confirmed") is True
+    finished = _confirmation_finished(row)
+    # The alternative finished N and already beat the baseline recorded on the
+    # row. A later cap stop on the confirmation-baseline arm does not erase that.
+    if finished or (alt_done and beat):
+        if beat or (finished and row.get("confirmation_beats_baseline") is True):
+            return "yes"
+        if row.get("confirmed") is False or row.get("confirmation_beats_baseline") is False:
+            return "no"
+        alt_p = _passes(row.get("confirmation_alt_passes"))
+        base_p = _passes(row.get("confirmation_baseline_passes"))
+        if alt_p is not None and base_p is not None:
+            return "yes" if alt_p > base_p else "no"
+        return NA
+    if row.get("stopped_by_cap") or row.get("confirmation_complete") is False:
         return "unresolved"
-    if row.get("confirmed") is True:
-        return "yes"
     if row.get("confirmed") is False:
         return "no"
     return NA
@@ -340,6 +377,21 @@ def _baseline_rate(baseline: dict | None, sample: dict | None) -> tuple[int | No
     return None, None
 
 
+def _baseline_edge(passes: int | None, n: int | None) -> str | None:
+    """Provisional edges where the binomial null is not used.
+
+    Near 0 is ``passes <= 1``. Near 30 is ``passes >= n_trials - 1`` (29 or 30
+    when N is 30). Both thresholds are provisional.
+    """
+    if passes is None or n is None or n < 1:
+        return None
+    if passes <= NEAR_EDGE_PASSES:
+        return "near-0"
+    if passes >= n - NEAR_EDGE_PASSES:
+        return "near-30"
+    return None
+
+
 def _null_q(passes: int | None, n: int | None) -> float | None:
     if passes is None or n is None or n < 1 or passes < 0 or passes > n:
         return None
@@ -499,45 +551,58 @@ def assemble(run_dir: Path) -> dict:
         passes, n = _baseline_rate(baselines.get(cell), sample_by_cell.get(cell))
         q = _null_q(passes, n)
         m = len(rows)
-        if q is None:
-            expected, null_rate = None, None
+        extreme = _baseline_edge(passes, n)
+        # Near 0/30 or 29-30/30: do not plug this p-hat into q. Absolute passes
+        # are reported instead. Other cells keep the Researcher's estimate.
+        if extreme or q is None:
+            expected, null_rate, q_used = None, None, None
         else:
             expected = m * q
             null_rate = 1.0 - (1.0 - q) ** m
-        near_zero = passes is not None and passes <= NEAR_ZERO_PASSES
+            q_used = q
         cells.append({
             "cell": cell,
             "any_confirmed": any_confirmed,
             "number_confirmed": confirmed_n,
             "unique_patches": len(patches),
+            "duplicate_patches": "yes" if rows and len(patches) < len(rows) else ("no" if rows else NA),
             "expected_null_count": expected,
             "null_rate": null_rate,
             "baseline_passes": passes,
             "n_trials": n,
-            "near_zero": near_zero,
+            "extreme": extreme,
             "absolute_passes": [item["_confirmation_passes"] for item in rows],
-            "q": q,
+            "q": q_used,
             "m": m,
         })
 
     confirmed = sum(1 for item in table1 if item["confirmed"] == "yes")
+    unresolved = sum(1 for item in table1 if item["confirmed"] == "unresolved")
     family = len(table1)
+    # Wilson denominator is resolved confirmation rows only. Unresolved is printed apart.
+    wilson_n = family - unresolved
     skipped = None if results is None else sum(
         1 for row in results if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP)
-    if family:
-        low, high = wilson_ci(confirmed, family)
+    if wilson_n:
+        low, high = wilson_ci(confirmed, wilson_n)
     else:
         low, high = (None, None)
+    # Sum q only over Table 1 rows whose cell is not on a near-0 or near-30 baseline.
+    q_of = {cell["cell"]: cell["q"] for cell in cells}
+    extreme_cells = {cell["cell"] for cell in cells if cell["extreme"]}
+    estimated_rows = [item for item in table1 if q_of.get(item["cell"]) is not None]
+    missing_q = [item for item in table1 if item["cell"] not in extreme_cells and q_of.get(item["cell"]) is None]
     expected_null = None
-    # Sum q over table-1 rows. Cells with a rate contribute m * q.
-    if table1 and all(cell["q"] is not None or cell["m"] == 0 for cell in cells):
-        expected_null = sum(cell["m"] * cell["q"] for cell in cells if cell["q"] is not None)
-    cell_null_expected = None
-    if cells and all(cell["null_rate"] is not None or cell["m"] == 0 for cell in cells):
-        cell_null_expected = sum(cell["null_rate"] or 0.0 for cell in cells)
-    cell_null_rate = None
-    if cell_null_expected is not None and cells:
-        cell_null_rate = cell_null_expected / len(cells)
+    if table1 and not missing_q and estimated_rows:
+        expected_null = sum(q_of[item["cell"]] for item in estimated_rows)
+    missing_cell = any(cell["m"] and not cell["extreme"] and cell["q"] is None for cell in cells)
+    rated = [cell for cell in cells if cell["null_rate"] is not None]
+    if missing_cell or not rated:
+        cell_null_expected = None
+        cell_null_rate = None
+    else:
+        cell_null_expected = sum(cell["null_rate"] for cell in rated)
+        cell_null_rate = cell_null_expected / len(rated)
     cells_hit = sum(1 for cell in cells if cell["number_confirmed"] >= 1)
     spend = _spend(run_dir)
     recorded_set_aside = []
@@ -550,7 +615,8 @@ def assemble(run_dir: Path) -> dict:
         "confirmed": confirmed,
         "confirmation_candidates": family,
         "confirm_skipped_not_top": skipped,
-        "unresolved": sum(1 for item in table1 if item["confirmed"] == "unresolved"),
+        "unresolved": unresolved,
+        "wilson_n": wilson_n,
         "wilson": (low, high),
         "expected_null_count": expected_null,
         "cells_with_confirmation": cells_hit,
@@ -577,9 +643,9 @@ def _table(headers: list[str], rows: list[list]) -> str:
 
 def render(doc: dict) -> str:
     """Markdown for an ``assemble`` document."""
-    family = doc["confirmation_candidates"]
     confirmed = doc["confirmed"]
-    rate = f"{confirmed} confirmed out of {family}" if doc["results_present"] else NA
+    wilson_n = doc["wilson_n"]
+    rate = f"{confirmed} confirmed out of {wilson_n}" if doc["results_present"] else NA
     if doc["wilson"][0] is None:
         wilson = NA
     else:
@@ -605,17 +671,20 @@ def render(doc: dict) -> str:
         "",
         f"confirm_skipped: not_top: {skipped_text}",
         "",
-        f"Unresolved (stopped_by_cap on a confirmation-stage row): {doc['unresolved']}.",
+        f"Unresolved (confirmation did not finish N on both arms): {doc['unresolved']}.",
+        "",
+        "Unresolved rows are left out of the Wilson denominator.",
         "",
         f"Cells with >=1 confirmation: {cell_line}. Null rate: {cell_null}. Expected null count: {cell_null_count}.",
         "",
-        "The expected null count and the cell null rate use the provisional formula in REPORT.md. "
-        "It needs the Researcher's confirmation. It is not a pre-registered gate.",
+        "Null count is the Researcher's formula (see below). Two caveats: the confirmation "
+        "arms are a fresh sample, independent of selection; the k candidates in a cell are "
+        "treated as independent unless the cell's Table 1 rows share a patch.",
         "",
         "## Table 1. Confirmation-stage candidates",
         "",
-        "One row per candidate that entered confirmation. Patch id is the proposal id "
-        "(the patch hash). Holm p is sensitivity only and does not change confirmed.",
+        "One row per candidate that entered confirmation. Patch id is `proposal_id`, the "
+        "content hash from `patches.patch_id`. Holm p is sensitivity only and does not change confirmed.",
         "",
         f"Holm family size: {doc['holm_family']}.",
         "",
@@ -638,31 +707,37 @@ def render(doc: dict) -> str:
     lines.append(_table(headers, body) if body else NA)
     lines.extend(["", "## Table 2. Cells", ""])
     cell_headers = [
-        "cell", "any candidate confirmed", "number confirmed", "unique patches",
+        "cell", "any candidate confirmed", "number confirmed", "unique patches", "duplicate patches",
         "expected null count", "null rate",
     ]
     cell_body = [[
         cell["cell"], cell["any_confirmed"], cell["number_confirmed"], cell["unique_patches"],
+        cell["duplicate_patches"],
         _fmt_float(cell["expected_null_count"]), _fmt_float(cell["null_rate"]),
     ] for cell in doc["cells"]]
     lines.append(_table(cell_headers, cell_body) if cell_body else NA)
-    lines.extend(["", "### Baseline near 0/30", ""])
-    near = [cell for cell in doc["cells"] if cell["near_zero"]]
+    lines.extend(["", "### Baseline near 0/30 or near 30/30", ""])
+    near = [cell for cell in doc["cells"] if cell["extreme"]]
+    lines.append(
+        f"Provisional thresholds: fresh baseline passes <= {NEAR_EDGE_PASSES} (near 0), "
+        f"or passes >= n_trials - {NEAR_EDGE_PASSES} (near 30: 29 or 30 when N is 30). "
+        "The null estimate is not used on these cells. The note is each alternative's "
+        "absolute confirmation pass count."
+    )
+    lines.append("")
     if not near:
         lines.append("none")
     else:
-        lines.append(
-            f"Provisional threshold: fresh baseline passes <= {NEAR_ZERO_PASSES}. "
-            "The note is the alternative's absolute confirmation pass count."
-        )
-        lines.append("")
         for cell in near:
             shown = []
             for value in cell["absolute_passes"]:
                 shown.append(NA if value is None else str(value))
             base = NA if cell["baseline_passes"] is None else f"{cell['baseline_passes']}/{cell['n_trials']}"
-            lines.append(f"- {cell['cell']}: fresh baseline {base}; confirmation passes: {', '.join(shown) or NA}")
-    lines.extend(["", "Needs the Researcher's confirmation. The near-0 threshold is not in the ideation docs.", ""])
+            lines.append(
+                f"- {cell['cell']} ({cell['extreme']}): fresh baseline {base}; "
+                f"confirmation passes: {', '.join(shown) or NA}"
+            )
+    lines.append("")
     lines.extend(["## Table 3. Agreement and limits", "", "### Method A vs Method B", ""])
     agreement = doc["agreement"]
     if agreement["status"] == NA:
@@ -708,18 +783,26 @@ def render(doc: dict) -> str:
         "",
         "## Null formula",
         "",
-        "PROVISIONAL. Needs the Researcher's confirmation. Not defined in CREDIT_ASSIGNMENT.md or IDEATION.md.",
+        "This is the Researcher's formula. The null is that the alternative is no better than "
+        "the baseline: both arms have the same pass probability p. p-hat for a cell is the "
+        "fresh baseline passes divided by n_trials (30 in the scored plan).",
         "",
-        "For a confirmation candidate, let X and Y be i.i.d. Binomial(n, p) with "
-        "p = fresh baseline passes / n_trials and n = n_trials. "
-        "q = P(X > Y) = (1 - P(X = Y)) / 2, and "
+        "q(p) = P(X > Y) for X and Y independent Binomial(n, p). Ties do not count. "
+        "That is (1 - P(X = Y)) / 2, with "
         "P(X = Y) = sum_k C(n, k)^2 p^(2k) (1-p)^(2(n-k)).",
         "",
-        "Headline expected null count = sum of q over Table 1 rows. "
-        "Cell expected null count = m * q. "
-        "Cell null rate = 1 - (1 - q)^m, treating that cell's m confirmation attempts as independent. "
-        "The headline null rate beside the cell count is the mean of those cell null rates. "
-        "The expected null count beside it is their sum: how many cells would show at least one confirmation.",
+        "Expected null count across the confirmation slots is the sum of q(p-hat) over Table 1 "
+        "rows, each slot using its cell's p-hat. One cell with k confirmation slots has null "
+        "probability of at least one confirmation 1 - (1 - q)^k. The headline null rate is the "
+        "mean of those cell probabilities. The headline expected cell count is their sum.",
+        "",
+        "Caveats. Confirmation is a fresh sample, independent of selection. The k candidates "
+        "in a cell are treated as independent only when they are not duplicate patches. "
+        "`proposal_id` is the content hash `patch_id` from `patches.py`; Table 2 flags a cell "
+        "when its Table 1 rows have fewer unique patch ids than rows. Cells with a fresh "
+        "baseline near 0 (passes <= 1) or near 30 (passes >= n_trials - 1) do not use q; "
+        "the report gives the alternative's absolute confirmation pass count instead. "
+        "Those two thresholds are provisional.",
         "",
     ])
     return "\n".join(lines)

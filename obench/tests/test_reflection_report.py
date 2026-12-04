@@ -14,6 +14,7 @@ from pathlib import Path
 
 from obench.reflection import report
 from obench.reflection import runner as rn
+from obench.stats import wilson_ci
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -214,11 +215,91 @@ class SpendAndLimits(unittest.TestCase):
         doc = report.assemble(run)
         self.assertEqual(doc["table1"][0]["confirmed"], "unresolved")
         self.assertEqual(doc["table1"][0]["duplicate_patch"], "yes")
-        self.assertTrue(doc["cells"][0]["near_zero"])
+        self.assertEqual(doc["cells"][0]["extreme"], "near-0")
+        self.assertIsNone(doc["cells"][0]["null_rate"])
+        self.assertEqual(doc["wilson_n"], 0)
         text = report.render(doc)
         self.assertIn("unresolved", text)
         self.assertIn("confirmation passes: 2", text)
-        self.assertIn("not available", text)  # fisher p and agreement and corewars
+        self.assertIn("not available", text)  # null estimate, fisher p, agreement, corewars
+        self.assertIn("near-0", text)
+
+    def test_finished_alternative_that_beat_baseline_stays_yes_when_baseline_arm_is_capped(self):
+        """Alt finished N and beat the baseline; confirmation-baseline stopped by the cap.
+
+        ``stopped_by_cap`` must not force unresolved once the alternative has
+        finished N and ``confirmation_beats_baseline`` is true.
+        """
+        run = Path(tempfile.mkdtemp())
+        (run / "credit_baseline.json").write_text(json.dumps({
+            "m/task": {"passes": 10, "completed": 30, "n_trials": 30, "set_aside": 0, "workers": 1,
+                       "baseline_commit": "abc", "image": {"id": "sha256:z"}, "image_matches_pin": True},
+        }), encoding="utf-8")
+        finished = {
+            "model": "m", "task": "task", "parent_trial_id": "beat", "proposal_id": "patch-beat",
+            "alternative_index": 0, "draw_order": 1, "n_trials": 30, "candidate": True,
+            "confirm_skipped": None, "stopped_by_cap": True, "confirmed": None,
+            "selection_baseline_passes": 10, "selection_alt_passes": 18,
+            "confirmation_alt_passes": 18, "confirmation_alt_completed": 30,
+            "confirmation_baseline_passes": 8, "confirmation_baseline_completed": 12,
+            "confirmation_beats_baseline": True, "confirmation_complete": False,
+            "confirmation_fisher_p": None,
+        }
+        short = {
+            "model": "m", "task": "task", "parent_trial_id": "short", "proposal_id": "patch-short",
+            "alternative_index": 0, "draw_order": 2, "n_trials": 30, "candidate": True,
+            "confirm_skipped": None, "stopped_by_cap": True, "confirmed": None,
+            "confirmation_alt_passes": 1, "confirmation_alt_completed": 4,
+            "confirmation_baseline_completed": None, "confirmation_complete": False,
+        }
+        _write_jsonl(run / "ideation_results.jsonl", [finished, short])
+        doc = report.assemble(run)
+        by_parent = {row["parent_trial_id"]: row["confirmed"] for row in doc["table1"]}
+        self.assertEqual(by_parent["beat"], "yes")
+        self.assertEqual(by_parent["short"], "unresolved")
+        self.assertEqual(report._confirmed_text(finished), "yes")
+        self.assertEqual(doc["confirmed"], 1)
+        self.assertEqual(doc["unresolved"], 1)
+        self.assertEqual(doc["wilson_n"], 1)
+        low, high = doc["wilson"]
+        self.assertEqual((low, high), wilson_ci(1, 1))
+
+    def test_near_30_baseline_skips_the_null_estimate(self):
+        run = Path(tempfile.mkdtemp())
+        (run / "credit_baseline.json").write_text(json.dumps({
+            "m/high": {"passes": 29, "completed": 30, "n_trials": 30, "set_aside": 0, "workers": 1,
+                       "baseline_commit": "abc", "image": {"id": "sha256:z"}, "image_matches_pin": False},
+            "m/full": {"passes": 30, "completed": 30, "n_trials": 30, "set_aside": 0, "workers": 1,
+                       "baseline_commit": "abc", "image": {"id": "sha256:z"}, "image_matches_pin": False},
+        }), encoding="utf-8")
+        rows = []
+        for task, parent, passes in (("high", "h", 29), ("full", "f", 30)):
+            rows.append({
+                "model": "m", "task": task, "parent_trial_id": parent, "proposal_id": f"patch-{task}",
+                "alternative_index": 0, "draw_order": 1, "n_trials": 30, "candidate": True,
+                "confirm_skipped": None, "confirmed": False,
+                "confirmation_alt_passes": passes, "confirmation_alt_completed": 30,
+                "confirmation_baseline_passes": passes, "confirmation_baseline_completed": 30,
+                "confirmation_complete": True, "confirmation_beats_baseline": False,
+                "selection_baseline_passes": passes, "selection_alt_passes": passes,
+            })
+        # Two Table 1 rows, one patch: the cell flag must say yes.
+        rows.append(dict(rows[0], parent_trial_id="h2", proposal_id="patch-high", alternative_index=1))
+        _write_jsonl(run / "ideation_results.jsonl", rows)
+        doc = report.assemble(run)
+        by_cell = {cell["cell"]: cell for cell in doc["cells"]}
+        self.assertEqual(by_cell["m/high"]["extreme"], "near-30")
+        self.assertEqual(by_cell["m/full"]["extreme"], "near-30")
+        self.assertIsNone(by_cell["m/high"]["null_rate"])
+        self.assertIsNone(by_cell["m/full"]["expected_null_count"])
+        self.assertEqual(by_cell["m/high"]["duplicate_patches"], "yes")
+        self.assertEqual(by_cell["m/high"]["unique_patches"], 1)
+        self.assertIsNone(doc["expected_null_count"])
+        text = report.render(doc)
+        self.assertIn("near-30", text)
+        self.assertIn("confirmation passes: 29, 29", text)
+        self.assertIn("confirmation passes: 30", text)
+        self.assertIn("Provisional thresholds", text)
 
     def test_cli_refuses_to_write_inside_the_run_and_writes_outside_it(self):
         run = Path(tempfile.mkdtemp())
