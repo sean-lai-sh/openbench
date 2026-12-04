@@ -152,6 +152,71 @@ class DryRunShape(unittest.TestCase):
         self.assertEqual(doc["agreement"]["probe_errors"], 1)
         self.assertEqual(doc["agreement"]["earliest_near_error"], 1)
 
+    def test_missing_credit_b_file_makes_agreement_not_available(self):
+        """An agreement file is not Method B evidence when credit_b.jsonl is absent.
+
+        REPORT.md: a missing Method B file is ``not available``, including
+        when credit_agreement.jsonl is present and same_step is filled in.
+        """
+        run = Path(tempfile.mkdtemp())
+        _write_jsonl(run / "credit_agreement.jsonl", [
+            {"same_step": True, "probe_error": False, "earliest_near_error_step": None,
+             "method_b_status": "empty_window"},
+        ])
+        doc = report.assemble(run)
+        self.assertEqual(doc["agreement"]["status"], "not available")
+        self.assertNotIn("rows", doc["agreement"])
+        self.assertIn("credit_b.jsonl", doc["agreement"]["reason"])
+        self.assertNotIn("same_step", report.render(doc))
+        self.assertFalse((run / "credit_b.jsonl").exists())
+
+    def test_confirm_all_ranks_recovered_draw_order_before_index(self):
+        """confirm=all leaves draw_order null. Rank from credit_draw.json first.
+
+        Highest selection passes still win. Among ties, an earlier draw
+        outranks a later draw that has a lower alternative index and an
+        earlier proposal id. Remaining ties use lower index, then proposal id.
+        """
+        run = Path(tempfile.mkdtemp())
+        (run / "credit_draw.json").write_text(json.dumps({
+            "m/task": {"status": "IN", "picks": [
+                {"draw_order": 1, "slot": 0, "trial_id": "early"},
+                {"draw_order": 2, "slot": 1, "trial_id": "late"},
+                {"draw_order": 3, "slot": 2, "trial_id": "most"},
+            ]},
+        }), encoding="utf-8")
+
+        def row(parent, proposal, index, passes):
+            return {
+                "model": "m", "task": "task", "parent_trial_id": parent,
+                "proposal_id": proposal, "alternative_index": index, "draw_order": None,
+                "confirm": "all", "confirm_k": 1, "confirm_skipped": None,
+                "n_trials": 30, "candidate": True, "confirmed": False,
+                "selection_baseline_passes": 10, "selection_alt_passes": passes,
+                "confirmation_complete": True,
+                "confirmation_alt_passes": passes, "confirmation_alt_completed": 30,
+                "confirmation_baseline_passes": 10, "confirmation_baseline_completed": 30,
+                "confirmation_beats_baseline": passes > 10,
+            }
+
+        # Written in the order a null draw_order would rank: lower index first.
+        _write_jsonl(run / "ideation_results.jsonl", [
+            row("late", "a-late", 0, 12),
+            row("early", "z-early", 1, 12),
+            row("early", "m-early", 5, 12),
+            row("early", "a-tie", 1, 12),
+            row("most", "zzz", 9, 20),
+        ])
+        doc = report.assemble(run)
+        ranked = [(item["rank"], item["proposal_id"], item["draw_order"]) for item in doc["table1"]]
+        self.assertEqual(ranked, [
+            (1, "zzz", 3),
+            (2, "a-tie", 1),
+            (3, "z-early", 1),
+            (4, "m-early", 1),
+            (5, "a-late", 2),
+        ])
+
 
 class SpendAndLimits(unittest.TestCase):
     def test_history_counts_once_and_root_is_excluded(self):
