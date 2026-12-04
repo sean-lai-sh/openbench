@@ -1627,14 +1627,28 @@ def load_existing_run_ids(results_path):
     return ids
 
 
-def append_row(results_path, row, *, reject_duplicate=False):
+def append_row(results_path, row, *, reject_duplicate=False, stage4_pins=None,
+               host_class=None):
     """Append one durable JSON line while serializing concurrent writers.
 
     When ``reject_duplicate`` is true, the run id is checked under the same
     lock as the append. This closes the race where two resumed invocations both
     observe a missing cell and append it after running concurrently.
+
+    A scored Stage 4 row is rejected before the write when it lacks a GCP
+    vm name and instance id, load-proof, or the stage pins, and a Mac mini
+    host cannot write one. Rows that are not scored Stage 4 rows keep the
+    ``ROW_FIELDS`` line they have always had.
     """
-    ordered = {key: row.get(key) for key in ROW_FIELDS}
+    from obench.stage4 import SCORED_ROW_FIELDS, consider_stage4_write
+    decision = consider_stage4_write(row, host=host_class, pins=stage4_pins)
+    if decision is not None and decision.scored:
+        source = decision.row
+        ordered = {key: source.get(key) for key in ROW_FIELDS}
+        for key in SCORED_ROW_FIELDS:
+            ordered[key] = source.get(key)
+    else:
+        ordered = {key: row.get(key) for key in ROW_FIELDS}
     with results_file_lock(results_path):
         if reject_duplicate and ordered.get("run_id") in load_existing_run_ids(
                 results_path):
