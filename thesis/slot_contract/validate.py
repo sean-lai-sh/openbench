@@ -3,7 +3,8 @@
 PR1 checks the vocabulary and the combination rules. It does not hash the
 genome, diff a proxy body, or decide whether a slot "showed an effect".
 Those are later gates. A needs-check cell is closed only in the registry
-data; naming that slot on that harness is rejected here.
+data. Naming that slot on a parent whose cell is open is rejected, and so
+is a non-default transplant whose donor cell is still open.
 """
 from __future__ import annotations
 
@@ -112,6 +113,17 @@ def validate_genome(genome, registry: Registry) -> ValidGenome:
                 ))
             else:
                 rejections.append(Rejection("unknown_variant", slot.id, variant_id))
+            legal = False
+        elif (
+            is_nondefault(variant, harness_id)
+            and variant.source_harness != harness_id
+            and variant.source_harness in slot.needs_check_harnesses
+        ):
+            rejections.append(Rejection(
+                "needs_check",
+                slot.id,
+                f"still open for donor {variant.source_harness}",
+            ))
             legal = False
         if legal and variant is not None:
             resolved.append(Assignment(slot, variant, is_nondefault(variant, harness_id)))

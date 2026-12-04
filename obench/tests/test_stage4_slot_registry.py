@@ -290,6 +290,19 @@ class GenomeValidator(unittest.TestCase):
         valid = validate_genome(genome("opencode", subagents="toggled"), self.registry)
         self.assertEqual(tuple(item.slot.id for item in valid.nondefault), ("subagents",))
 
+    def test_rejects_a_transplant_from_an_open_donor_cell(self):
+        edit = self.reject(genome("opencode", edit_format="pi"))
+        self.assertEqual(edit.codes(), ("needs_check",))
+        self.assertIn("pi", edit.rejections[0].detail)
+        todo = self.reject(genome("opencode", planning_todo="zcode"))
+        self.assertEqual(todo.codes(), ("needs_check",))
+        self.assertIn("zcode", todo.rejections[0].detail)
+
+    def test_accepts_a_transplant_from_a_closed_donor_cell(self):
+        valid = validate_genome(genome("opencode", edit_format="codex"), self.registry)
+        self.assertEqual(tuple(item.slot.id for item in valid.nondefault), ("edit_format",))
+        self.assertEqual(valid.assignments[0].variant.source_harness, "codex")
+
     def test_rejects_more_than_three_nondefault_slots(self):
         four = genome(
             "hermes",
