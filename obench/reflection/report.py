@@ -193,6 +193,22 @@ def _draw_orders(run_dir: Path) -> dict[str, int]:
     return orders
 
 
+def _resolved_draw_order(row: dict, orders: dict[str, int]) -> int | None:
+    """Draw order on the result row, else the seeded pick in ``credit_draw.json``.
+
+    ``confirm=all`` leaves ``draw_order`` null. Ranking and Table 1 both use
+    this value, so a tie follows earlier draw, then lower index, then proposal id.
+    """
+    draw_order = row.get("draw_order")
+    if isinstance(draw_order, int) and not isinstance(draw_order, bool):
+        return draw_order
+    parent = row.get("parent_trial_id")
+    fallback = orders.get(parent) if isinstance(parent, str) else None
+    if isinstance(fallback, int) and not isinstance(fallback, bool):
+        return fallback
+    return None
+
+
 def _baselines(run_dir: Path) -> dict[str, dict]:
     doc = _read_json(run_dir / "credit_baseline.json")
     if not isinstance(doc, dict):
@@ -221,12 +237,18 @@ def _b_statuses(run_dir: Path) -> list[str] | None:
 def _agreement(run_dir: Path) -> dict:
     """Read an existing agreement table. Never write one.
 
-    An all-unusable Method B file (every row ``empty_window``, ``empty_trace``,
-    or ``judge_error``) is ``not available`` even if a tautological
-    ``same_step`` column could be derived.
+    ``credit_b.jsonl`` has to be in the run. A missing file, an empty file,
+    or a file whose every row is ``empty_window``, ``empty_trace``, or
+    ``judge_error`` is ``not available`` even when ``credit_agreement.jsonl``
+    is present. The report does not derive a tautological ``same_step``.
     """
     statuses = _b_statuses(run_dir)
-    if statuses is not None and (not statuses or all(status in _B_UNUSABLE for status in statuses)):
+    if statuses is None:
+        return {
+            "status": NA,
+            "reason": "credit_b.jsonl is not in the run directory, so A/B agreement is not available.",
+        }
+    if not statuses or all(status in _B_UNUSABLE for status in statuses):
         detail = "empty_window" if statuses and all(status == "empty_window" for status in statuses) else "no usable Method B window"
         return {"status": NA, "reason": f"Method B rows are {detail}, so A/B agreement is not available."}
     path = run_dir / "credit_agreement.jsonl"
@@ -468,7 +490,10 @@ def assemble(run_dir: Path) -> dict:
     for row in stage:
         by_cell.setdefault(_cell_name(row), []).append(row)
     for rows in by_cell.values():
-        rows.sort(key=idn._candidate_rank)
+        # Recover draw_order before sorting. confirm=all leaves it null, and
+        # _candidate_rank would otherwise break the tie on index or proposal id.
+        rows.sort(key=lambda row: idn._candidate_rank(
+            {**row, "draw_order": _resolved_draw_order(row, orders)}))
 
     fisher = [_number(row.get("confirmation_fisher_p")) for row in stage]
     holm_all = holm(fisher)
@@ -479,9 +504,7 @@ def assemble(run_dir: Path) -> dict:
         for rank, row in enumerate(rows, start=1):
             idx = position[id(row)]
             parent = row.get("parent_trial_id")
-            draw_order = row.get("draw_order")
-            if not isinstance(draw_order, int) or isinstance(draw_order, bool):
-                draw_order = orders.get(parent) if isinstance(parent, str) else None
+            draw_order = _resolved_draw_order(row, orders)
             proposal_id = row.get("proposal_id") if isinstance(row.get("proposal_id"), str) else None
             duplicate = None
             if proposal_id and patch_counts:
