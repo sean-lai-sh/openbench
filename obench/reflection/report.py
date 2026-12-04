@@ -1,0 +1,755 @@
+"""Read-only markdown report for a finished reflection-loop run.
+
+    python3 -m obench.reflection.report --run <run dir> [--out report.md]
+
+The report never writes inside the run directory. Missing inputs are the
+words ``not available``. The null-count formula is provisional: it is not
+defined in the credit-assignment or ideation docs, and REPORT.md says so.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from collections import Counter
+from pathlib import Path
+
+from obench.reflection import ideation as idn
+from obench.reflection import runner as rn
+from obench.stats import wilson_ci
+
+NA = "not available"
+NEAR_ZERO_PASSES = 1  # provisional: fresh baseline passes <= 1 counts as near 0/30
+_B_UNUSABLE = frozenset({"empty_window", "empty_trace", "judge_error"})
+_ARM_LABELS = ("confirm-baseline", "confirm", "select")
+
+
+def holm(p_values: list[float | None]) -> list[float | None]:
+    """Holm step-down adjusted p-values, capped at 1.
+
+    Numeric inputs are the family. ``None`` stays ``None``. Ties keep the
+    original order, matching ``p.adjust(..., method="holm")``.
+    """
+    indexed = [(i, p) for i, p in enumerate(p_values) if isinstance(p, (int, float)) and not isinstance(p, bool)]
+    adjusted: list[float | None] = [None] * len(p_values)
+    if not indexed:
+        return adjusted
+    m = len(indexed)
+    ordered = sorted(indexed, key=lambda item: (item[1], item[0]))
+    running = 0.0
+    for rank, (idx, p) in enumerate(ordered, start=1):
+        running = max(running, min(1.0, (m - rank + 1) * float(p)))
+        adjusted[idx] = running
+    return adjusted
+
+
+def pair_tie_probability(n: int, p: float) -> float:
+    """P(X = Y) for X, Y i.i.d. Binomial(n, p)."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError(f"n must be a non-negative int, got {n!r}")
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= float(p) <= 1.0:
+        raise ValueError(f"p must be in [0, 1], got {p!r}")
+    rate = float(p)
+    other = 1.0 - rate
+    total = 0.0
+    for k in range(n + 1):
+        total += math.comb(n, k) ** 2 * rate ** (2 * k) * other ** (2 * (n - k))
+    return total
+
+
+def null_confirm_probability(n: int, p: float) -> float:
+    """P(X > Y) for X, Y i.i.d. Binomial(n, p). See REPORT.md."""
+    return (1.0 - pair_tie_probability(n, p)) / 2.0
+
+
+def _read_json(path: Path):
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+
+
+def _number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _passes(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _cell_name(row: dict) -> str:
+    model, task = row.get("model"), row.get("task")
+    if isinstance(model, str) and isinstance(task, str) and model and task:
+        return f"{model}/{task}"
+    return NA
+
+
+def _md(value) -> str:
+    text = NA if value is None else str(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _fmt_float(value: float | None, digits: int = 4) -> str:
+    if value is None:
+        return NA
+    return f"{value:.{digits}f}"
+
+
+def _yes_no(value) -> str:
+    if value is True:
+        return "yes"
+    if value is False:
+        return "no"
+    return NA
+
+
+def _confirmed_text(row: dict) -> str:
+    if row.get("stopped_by_cap"):
+        return "unresolved"
+    if row.get("confirmed") is True:
+        return "yes"
+    if row.get("confirmed") is False:
+        return "no"
+    return NA
+
+
+def _gain(alt, base) -> str:
+    left, right = _passes(alt), _passes(base)
+    if left is None or right is None:
+        return NA
+    return f"{left - right:+d}"
+
+
+def _rate_pair(passes, n) -> str:
+    got, trials = _passes(passes), _passes(n)
+    if got is None or trials is None:
+        return NA
+    return f"{got}/{trials}"
+
+
+def is_confirmation_stage(row: dict) -> bool:
+    """A result row that entered confirmation, including a cap stop there.
+
+    ``confirm_skipped: not_top`` stays out. A selection cap stop has
+    ``candidate`` null and stays out too.
+    """
+    if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP:
+        return False
+    if row.get("confirmation_run_dirs"):
+        return True
+    if row.get("confirmed") is True or row.get("confirmed") is False:
+        return True
+    return bool(row.get("stopped_by_cap") and row.get("candidate") is True)
+
+
+def _draw_orders(run_dir: Path) -> dict[str, int]:
+    doc = _read_json(run_dir / "credit_draw.json")
+    orders: dict[str, int] = {}
+    if not isinstance(doc, dict):
+        return orders
+    for rec in doc.values():
+        if not isinstance(rec, dict):
+            continue
+        for pick in rec.get("picks") or []:
+            if not isinstance(pick, dict):
+                continue
+            trial_id, order = pick.get("trial_id"), pick.get("draw_order")
+            if isinstance(trial_id, str) and isinstance(order, int) and not isinstance(order, bool):
+                orders[trial_id] = order
+    return orders
+
+
+def _baselines(run_dir: Path) -> dict[str, dict]:
+    doc = _read_json(run_dir / "credit_baseline.json")
+    if not isinstance(doc, dict):
+        return {}
+    return {key: row for key, row in doc.items() if isinstance(row, dict)}
+
+
+def _accepted_patch_counts(run_dir: Path) -> Counter:
+    counts: Counter = Counter()
+    for row in rn.read_rows(run_dir / "ideation.jsonl"):
+        if row.get("status") != "accepted":
+            continue
+        proposal_id = row.get("proposal_id")
+        if isinstance(proposal_id, str) and proposal_id:
+            counts[proposal_id] += 1
+    return counts
+
+
+def _b_statuses(run_dir: Path) -> list[str] | None:
+    path = run_dir / "credit_b.jsonl"
+    if not path.is_file():
+        return None
+    return [str(row.get("status") or "") for row in rn.read_rows(path)]
+
+
+def _agreement(run_dir: Path) -> dict:
+    """Read an existing agreement table. Never write one.
+
+    An all-unusable Method B file (every row ``empty_window``, ``empty_trace``,
+    or ``judge_error``) is ``not available`` even if a tautological
+    ``same_step`` column could be derived.
+    """
+    statuses = _b_statuses(run_dir)
+    if statuses is not None and (not statuses or all(status in _B_UNUSABLE for status in statuses)):
+        detail = "empty_window" if statuses and all(status == "empty_window" for status in statuses) else "no usable Method B window"
+        return {"status": NA, "reason": f"Method B rows are {detail}, so A/B agreement is not available."}
+    path = run_dir / "credit_agreement.jsonl"
+    if not path.is_file():
+        return {"status": NA, "reason": "credit_agreement.jsonl is not in the run directory."}
+    rows = rn.read_rows(path)
+    if not rows:
+        return {"status": NA, "reason": "credit_agreement.jsonl has no rows."}
+    return {
+        "status": "present",
+        "rows": len(rows),
+        "same_step": sum(1 for row in rows if row.get("same_step") is True),
+        "probe_errors": sum(1 for row in rows if row.get("probe_error") is True),
+        "earliest_near_error": sum(1 for row in rows if row.get("earliest_near_error_step") is not None),
+        "reason": "Counts are the rows already in credit_agreement.jsonl.",
+    }
+
+
+def _corewars(run_dir: Path) -> dict:
+    """Uncensored vs censored corewars, only from files already in this run.
+
+    The pilot's 27/30 and 19/30 readings, and the separate uncensored 28/30
+    archive, are not copied in from outside ``run_dir`` and are not recomputed.
+    """
+    if (run_dir / "relabel.csv").is_file():
+        return {
+            "status": NA,
+            "reason": "relabel.csv is present, but uncensored vs censored pass rates are not recomputed.",
+        }
+    return {
+        "status": NA,
+        "reason": "No relabel.csv in this run directory. The pilot archive is not consulted.",
+    }
+
+
+def _ledger_cost(row: dict) -> float:
+    cost = row.get("cost_usd")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return 0.0
+    return float(cost)
+
+
+def _is_history(rel: Path) -> bool:
+    parts = rel.parts
+    return len(parts) >= 2 and parts[0] == "credit_baseline" and parts[1] == "history"
+
+
+def _arm_kind(rel: Path) -> str:
+    parts = rel.parts
+    if len(parts) >= 2 and parts[0] == "credit_baseline" and parts[1] == "runs":
+        return "baseline"
+    if parts and parts[0] == "ideation":
+        for label in _ARM_LABELS:
+            if label in parts:
+                return label
+    return "other"
+
+
+def _spend(run_dir: Path) -> dict:
+    """Same trial-id rule as ``SpendLedger.seed_run``.
+
+    History rows add to the spend total and to ``history_usd``. They are not
+    scored arms. The run-root ``trials.jsonl`` is not opened for this total.
+    """
+    seen: set[str] = set()
+    arms: dict[str, dict] = {}
+    history_usd = 0.0
+    history_trials = 0
+    history_dir = run_dir / "credit_baseline" / "history"
+    set_aside = 0
+    infra = 0
+    for name in ("credit_baseline", "ideation"):
+        root = run_dir / name
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("trials.jsonl")):
+            rel = path.relative_to(run_dir)
+            history = _is_history(rel)
+            kind = "history" if history else _arm_kind(rel)
+            key = rel.parent.as_posix()
+            bucket = arms.setdefault(key, {"arm": key, "kind": kind, "trials": 0, "cost_usd": 0.0, "history": history})
+            for row in rn.read_rows(path):
+                trial_id = row.get("trial_id")
+                if not isinstance(trial_id, str) or not trial_id or trial_id in seen:
+                    continue
+                seen.add(trial_id)
+                amount = _ledger_cost(row)
+                status = row.get("status")
+                if status in rn.SET_ASIDE:
+                    set_aside += 1
+                elif status in rn.INFRA_STATUSES:
+                    infra += 1
+                if history:
+                    history_usd += amount
+                    history_trials += 1
+                else:
+                    bucket["trials"] += 1
+                    bucket["cost_usd"] += amount
+    scored = [row for row in arms.values() if not row["history"] and (row["trials"] or row["cost_usd"])]
+    for row in scored:
+        row["cost_usd"] = round(row["cost_usd"], 6)
+    history_usd = round(history_usd, 6)
+    total = round(sum(row["cost_usd"] for row in scored) + history_usd, 6)
+    root = run_dir / "trials.jsonl"
+    root_rows = len(rn.read_rows(root)) if root.is_file() else None
+    return {
+        "total_usd": total,
+        "history_usd": history_usd if history_dir.is_dir() else None,
+        "history_trials": history_trials if history_dir.is_dir() else None,
+        "arms": sorted(scored, key=lambda row: (row["kind"], row["arm"])),
+        "set_aside": set_aside,
+        "infra": infra,
+        "root_rows": root_rows,
+        "arm_trial_ids": len(seen),
+    }
+
+
+def _cap_stops(baselines: dict[str, dict], results: list[dict]) -> int:
+    stops = sum(1 for row in baselines.values() if row.get("stopped_by_cap"))
+    stops += sum(1 for row in results if row.get("stopped_by_cap"))
+    return stops
+
+
+def _baseline_rate(baseline: dict | None, sample: dict | None) -> tuple[int | None, int | None]:
+    if isinstance(baseline, dict) and not baseline.get("stopped_by_cap"):
+        passes, n = _passes(baseline.get("passes")), _passes(baseline.get("n_trials"))
+        completed = _passes(baseline.get("completed"))
+        if passes is not None and n is not None and completed == n:
+            return passes, n
+        if passes is not None and n is not None and completed is None:
+            return passes, n
+    if isinstance(sample, dict):
+        passes = _passes(sample.get("selection_baseline_passes"))
+        n = _passes(sample.get("n_trials"))
+        completed = _passes(sample.get("selection_baseline_completed"))
+        if passes is not None and n is not None and (completed is None or completed == n):
+            return passes, n
+    return None, None
+
+
+def _null_q(passes: int | None, n: int | None) -> float | None:
+    if passes is None or n is None or n < 1 or passes < 0 or passes > n:
+        return None
+    return null_confirm_probability(n, passes / n)
+
+
+def _arm_trials(run_dir: Path, row: dict) -> list[dict]:
+    dirs = row.get("confirmation_run_dirs")
+    rel = None
+    if isinstance(dirs, list) and dirs:
+        rel = dirs[0]
+    elif isinstance(row.get("selection_run_dir"), str):
+        rel = row["selection_run_dir"]
+    if not isinstance(rel, str) or not rel:
+        return []
+    path = run_dir / rel / "trials.jsonl"
+    if not path.is_file():
+        return []
+    return rn.read_rows(path)
+
+
+def _host_load(trials: list[dict]) -> str:
+    loads = [row.get("host_load") for row in trials if isinstance(row.get("host_load"), dict)]
+    if not loads:
+        return NA
+    cpus = sorted({str(item.get("cpus")) for item in loads})
+    start, end = loads[0].get("start"), loads[-1].get("end")
+    return f"cpus={','.join(cpus)}; first start={start}; last end={end}"
+
+
+def _runtime_ratio(task: str, trials: list[dict]) -> str:
+    if task != "query-optimize":
+        return NA
+    values = [_number(row.get("runtime_ratio")) for row in trials]
+    values = [value for value in values if value is not None]
+    if not values:
+        return NA
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+    return f"{median:.4f} (median of {len(values)})"
+
+
+def _metadata(run_dir: Path, row: dict, baseline: dict | None) -> dict:
+    image = baseline.get("image") if isinstance(baseline, dict) else None
+    image_id = image.get("id") if isinstance(image, dict) else None
+    matches = baseline.get("image_matches_pin") if isinstance(baseline, dict) and "image_matches_pin" in baseline else None
+    if matches is True:
+        matches_text = "true"
+    elif matches is False:
+        matches_text = "false"
+    elif isinstance(baseline, dict) and "image_matches_pin" in baseline:
+        matches_text = "null"
+    else:
+        matches_text = NA
+    workers = baseline.get("workers") if isinstance(baseline, dict) else None
+    if isinstance(workers, bool) or not isinstance(workers, int):
+        workers_text = NA
+    else:
+        workers_text = str(workers)
+    commit = row.get("baseline_commit") or row.get("code_commit")
+    if not isinstance(commit, str) or not commit:
+        commit = baseline.get("baseline_commit") if isinstance(baseline, dict) else None
+    trials = _arm_trials(run_dir, row)
+    return {
+        "commit": commit if isinstance(commit, str) and commit else NA,
+        "image_id": image_id if isinstance(image_id, str) and image_id else NA,
+        "image_matches_pin": matches_text,
+        "workers": workers_text,
+        "host_load": _host_load(trials),
+        "runtime_ratio": _runtime_ratio(str(row.get("task") or ""), trials),
+    }
+
+
+def assemble(run_dir: Path) -> dict:
+    """Structured report. Reads the run directory and writes nothing."""
+    run_dir = Path(run_dir)
+    results = rn.read_rows(run_dir / "ideation_results.jsonl") if (run_dir / "ideation_results.jsonl").is_file() else None
+    baselines = _baselines(run_dir)
+    orders = _draw_orders(run_dir)
+    patch_counts = _accepted_patch_counts(run_dir)
+    stage = [row for row in (results or []) if is_confirmation_stage(row)]
+    by_cell: dict[str, list[dict]] = {}
+    for row in stage:
+        by_cell.setdefault(_cell_name(row), []).append(row)
+    for rows in by_cell.values():
+        rows.sort(key=idn._candidate_rank)
+
+    fisher = [_number(row.get("confirmation_fisher_p")) for row in stage]
+    holm_all = holm(fisher)
+    position = {id(row): i for i, row in enumerate(stage)}
+    table1 = []
+    for cell, rows in by_cell.items():
+        local = holm([_number(row.get("confirmation_fisher_p")) for row in rows])
+        for rank, row in enumerate(rows, start=1):
+            idx = position[id(row)]
+            parent = row.get("parent_trial_id")
+            draw_order = row.get("draw_order")
+            if not isinstance(draw_order, int) or isinstance(draw_order, bool):
+                draw_order = orders.get(parent) if isinstance(parent, str) else None
+            proposal_id = row.get("proposal_id") if isinstance(row.get("proposal_id"), str) else None
+            duplicate = None
+            if proposal_id and patch_counts:
+                duplicate = patch_counts[proposal_id] > 1
+            elif proposal_id:
+                duplicate = sum(1 for item in stage if item.get("proposal_id") == proposal_id) > 1
+            n = row.get("n_trials")
+            meta = _metadata(run_dir, row, baselines.get(cell))
+            table1.append({
+                "cell": cell,
+                "parent_trial_id": parent if isinstance(parent, str) else NA,
+                "proposal_id": proposal_id or NA,
+                "patch_id": proposal_id or NA,
+                "duplicate_patch": _yes_no(duplicate) if duplicate is not None else NA,
+                "rank": rank,
+                "draw_order": draw_order if isinstance(draw_order, int) and not isinstance(draw_order, bool) else NA,
+                "selection": _rate_pair(row.get("selection_alt_passes"), n),
+                "fresh_baseline": _rate_pair(row.get("selection_baseline_passes"), n),
+                "confirmation": _rate_pair(row.get("confirmation_alt_passes"), n),
+                "confirmation_baseline": _rate_pair(row.get("confirmation_baseline_passes"), n),
+                "candidate": _yes_no(row.get("candidate")) if "candidate" in row else NA,
+                "confirmed": _confirmed_text(row),
+                "fisher_p": _fmt_float(_number(row.get("confirmation_fisher_p")), 6),
+                "holm_within_cell": _fmt_float(local[rank - 1], 6),
+                "holm_across": _fmt_float(holm_all[idx], 6),
+                "selection_gain": _gain(row.get("selection_alt_passes"), row.get("selection_baseline_passes")),
+                "confirmation_gain": _gain(row.get("confirmation_alt_passes"), row.get("confirmation_baseline_passes")),
+                **meta,
+                "_fisher": _number(row.get("confirmation_fisher_p")),
+                "_selection_baseline_passes": _passes(row.get("selection_baseline_passes")),
+                "_confirmation_passes": _passes(row.get("confirmation_alt_passes")),
+                "_n": _passes(n),
+            })
+    table1.sort(key=lambda item: (item["cell"], item["rank"] if isinstance(item["rank"], int) else 10**9))
+
+    cell_names = sorted(set(baselines) | set(by_cell) | {
+        _cell_name(row) for row in (results or []) if _cell_name(row) != NA
+    })
+    # Group table1 by cell for nulls. Also keep result samples for fallback p.
+    sample_by_cell: dict[str, dict] = {}
+    for row in results or []:
+        sample_by_cell.setdefault(_cell_name(row), row)
+    cells = []
+    for cell in cell_names:
+        rows = [item for item in table1 if item["cell"] == cell]
+        confirmed_n = sum(1 for item in rows if item["confirmed"] == "yes")
+        any_unresolved = any(item["confirmed"] == "unresolved" for item in rows)
+        if confirmed_n:
+            any_confirmed = "yes"
+        elif any_unresolved:
+            any_confirmed = "unresolved"
+        elif rows:
+            any_confirmed = "no"
+        else:
+            any_confirmed = "no" if cell in baselines or cell in sample_by_cell else NA
+        patches = {item["patch_id"] for item in rows if item["patch_id"] != NA}
+        passes, n = _baseline_rate(baselines.get(cell), sample_by_cell.get(cell))
+        q = _null_q(passes, n)
+        m = len(rows)
+        if q is None:
+            expected, null_rate = None, None
+        else:
+            expected = m * q
+            null_rate = 1.0 - (1.0 - q) ** m
+        near_zero = passes is not None and passes <= NEAR_ZERO_PASSES
+        cells.append({
+            "cell": cell,
+            "any_confirmed": any_confirmed,
+            "number_confirmed": confirmed_n,
+            "unique_patches": len(patches),
+            "expected_null_count": expected,
+            "null_rate": null_rate,
+            "baseline_passes": passes,
+            "n_trials": n,
+            "near_zero": near_zero,
+            "absolute_passes": [item["_confirmation_passes"] for item in rows],
+            "q": q,
+            "m": m,
+        })
+
+    confirmed = sum(1 for item in table1 if item["confirmed"] == "yes")
+    family = len(table1)
+    skipped = None if results is None else sum(
+        1 for row in results if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP)
+    if family:
+        low, high = wilson_ci(confirmed, family)
+    else:
+        low, high = (None, None)
+    expected_null = None
+    # Sum q over table-1 rows. Cells with a rate contribute m * q.
+    if table1 and all(cell["q"] is not None or cell["m"] == 0 for cell in cells):
+        expected_null = sum(cell["m"] * cell["q"] for cell in cells if cell["q"] is not None)
+    cell_null_expected = None
+    if cells and all(cell["null_rate"] is not None or cell["m"] == 0 for cell in cells):
+        cell_null_expected = sum(cell["null_rate"] or 0.0 for cell in cells)
+    cell_null_rate = None
+    if cell_null_expected is not None and cells:
+        cell_null_rate = cell_null_expected / len(cells)
+    cells_hit = sum(1 for cell in cells if cell["number_confirmed"] >= 1)
+    spend = _spend(run_dir)
+    recorded_set_aside = []
+    for row in baselines.values():
+        if "set_aside" in row and _passes(row.get("set_aside")) is not None:
+            recorded_set_aside.append(row["set_aside"])
+    return {
+        "run_dir": str(run_dir),
+        "results_present": results is not None,
+        "confirmed": confirmed,
+        "confirmation_candidates": family,
+        "confirm_skipped_not_top": skipped,
+        "unresolved": sum(1 for item in table1 if item["confirmed"] == "unresolved"),
+        "wilson": (low, high),
+        "expected_null_count": expected_null,
+        "cells_with_confirmation": cells_hit,
+        "cell_count": len(cells),
+        "cell_null_expected": cell_null_expected,
+        "cell_null_rate": cell_null_rate,
+        "table1": table1,
+        "cells": cells,
+        "agreement": _agreement(run_dir),
+        "corewars": _corewars(run_dir),
+        "spend": spend,
+        "cap_stops": _cap_stops(baselines, results or []),
+        "recorded_set_aside": None if not baselines else sum(recorded_set_aside) if len(recorded_set_aside) == len(baselines) else None,
+        "holm_family": family,
+    }
+
+
+def _table(headers: list[str], rows: list[list]) -> str:
+    head = "| " + " | ".join(headers) + " |"
+    rule = "| " + " | ".join("---" for _ in headers) + " |"
+    body = ["| " + " | ".join(_md(cell) for cell in row) + " |" for row in rows]
+    return "\n".join([head, rule, *body]) if body else "\n".join([head, rule, "| " + " | ".join(NA for _ in headers) + " |"])
+
+
+def render(doc: dict) -> str:
+    """Markdown for an ``assemble`` document."""
+    family = doc["confirmation_candidates"]
+    confirmed = doc["confirmed"]
+    rate = f"{confirmed} confirmed out of {family}" if doc["results_present"] else NA
+    if doc["wilson"][0] is None:
+        wilson = NA
+    else:
+        wilson = f"[{doc['wilson'][0]:.4f}, {doc['wilson'][1]:.4f}]"
+    expected = _fmt_float(doc["expected_null_count"])
+    skipped = doc["confirm_skipped_not_top"]
+    skipped_text = NA if skipped is None else str(skipped)
+    cell_n = doc["cell_count"]
+    cell_hit = doc["cells_with_confirmation"]
+    cell_line = NA if not doc["results_present"] and not cell_n else f"{cell_hit} out of {cell_n}"
+    cell_null = _fmt_float(doc["cell_null_rate"])
+    cell_null_count = _fmt_float(doc["cell_null_expected"])
+    lines = [
+        "# Reflection loop report",
+        "",
+        f"Run: `{doc['run_dir']}`",
+        "",
+        "Read-only. This file is not part of the run data.",
+        "",
+        "## Headline",
+        "",
+        f"Confirmed candidates: {rate}. Wilson 95% CI {wilson}. Expected null count: {expected}.",
+        "",
+        f"confirm_skipped: not_top: {skipped_text}",
+        "",
+        f"Unresolved (stopped_by_cap on a confirmation-stage row): {doc['unresolved']}.",
+        "",
+        f"Cells with >=1 confirmation: {cell_line}. Null rate: {cell_null}. Expected null count: {cell_null_count}.",
+        "",
+        "The expected null count and the cell null rate use the provisional formula in REPORT.md. "
+        "It needs the Researcher's confirmation. It is not a pre-registered gate.",
+        "",
+        "## Table 1. Confirmation-stage candidates",
+        "",
+        "One row per candidate that entered confirmation. Patch id is the proposal id "
+        "(the patch hash). Holm p is sensitivity only and does not change confirmed.",
+        "",
+        f"Holm family size: {doc['holm_family']}.",
+        "",
+    ]
+    headers = [
+        "cell", "parent trial id", "proposal id", "patch id", "duplicate patch", "rank", "draw order",
+        "selection passes", "fresh baseline passes", "confirmation passes", "confirmation-baseline passes",
+        "candidate", "confirmed", "Fisher p", "Holm p within cell", "Holm p across",
+        "selection gain", "confirmation gain", "commit", "image id", "image_matches_pin", "workers",
+        "host_load", "query-optimize runtime ratio",
+    ]
+    body = [[
+        row["cell"], row["parent_trial_id"], row["proposal_id"], row["patch_id"], row["duplicate_patch"],
+        row["rank"], row["draw_order"], row["selection"], row["fresh_baseline"], row["confirmation"],
+        row["confirmation_baseline"], row["candidate"], row["confirmed"], row["fisher_p"],
+        row["holm_within_cell"], row["holm_across"], row["selection_gain"], row["confirmation_gain"],
+        row["commit"], row["image_id"], row["image_matches_pin"], row["workers"], row["host_load"],
+        row["runtime_ratio"],
+    ] for row in doc["table1"]]
+    lines.append(_table(headers, body) if body else NA)
+    lines.extend(["", "## Table 2. Cells", ""])
+    cell_headers = [
+        "cell", "any candidate confirmed", "number confirmed", "unique patches",
+        "expected null count", "null rate",
+    ]
+    cell_body = [[
+        cell["cell"], cell["any_confirmed"], cell["number_confirmed"], cell["unique_patches"],
+        _fmt_float(cell["expected_null_count"]), _fmt_float(cell["null_rate"]),
+    ] for cell in doc["cells"]]
+    lines.append(_table(cell_headers, cell_body) if cell_body else NA)
+    lines.extend(["", "### Baseline near 0/30", ""])
+    near = [cell for cell in doc["cells"] if cell["near_zero"]]
+    if not near:
+        lines.append("none")
+    else:
+        lines.append(
+            f"Provisional threshold: fresh baseline passes <= {NEAR_ZERO_PASSES}. "
+            "The note is the alternative's absolute confirmation pass count."
+        )
+        lines.append("")
+        for cell in near:
+            shown = []
+            for value in cell["absolute_passes"]:
+                shown.append(NA if value is None else str(value))
+            base = NA if cell["baseline_passes"] is None else f"{cell['baseline_passes']}/{cell['n_trials']}"
+            lines.append(f"- {cell['cell']}: fresh baseline {base}; confirmation passes: {', '.join(shown) or NA}")
+    lines.extend(["", "Needs the Researcher's confirmation. The near-0 threshold is not in the ideation docs.", ""])
+    lines.extend(["## Table 3. Agreement and limits", "", "### Method A vs Method B", ""])
+    agreement = doc["agreement"]
+    if agreement["status"] == NA:
+        lines.append(NA)
+        lines.append("")
+        lines.append(agreement["reason"])
+    else:
+        lines.append(_table(
+            ["rows", "same_step", "probe_errors", "earliest_near_error"],
+            [[agreement["rows"], agreement["same_step"], agreement["probe_errors"], agreement["earliest_near_error"]]],
+        ))
+        lines.append("")
+        lines.append(agreement["reason"])
+    lines.extend(["", "### Corewars uncensored vs censored", "", doc["corewars"]["status"], ""])
+    lines.append(doc["corewars"]["reason"])
+    lines.append("")
+    lines.extend(["### Limits", ""])
+    spend = doc["spend"]
+    set_aside_recorded = NA if doc["recorded_set_aside"] is None else str(doc["recorded_set_aside"])
+    root_rows = NA if spend["root_rows"] is None else str(spend["root_rows"])
+    history = NA if spend["history_usd"] is None else f"{spend['history_usd']:.6f} ({spend['history_trials']} trial ids)"
+    lines.append(f"Set-aside trials (unique ids under credit_baseline/ and ideation/, including history/): {spend['set_aside']}.")
+    lines.append("")
+    lines.append(f"Infrastructure trials (same walk): {spend['infra']}.")
+    lines.append("")
+    lines.append(f"Fresh-baseline set_aside sum (credit_baseline.json): {set_aside_recorded}.")
+    lines.append("")
+    lines.append(f"Cap stops (stopped_by_cap on baseline rows and ideation results): {doc['cap_stops']}.")
+    lines.append("")
+    lines.append(f"Run-root trials.jsonl rows excluded from spend: {root_rows}.")
+    lines.append("")
+    lines.append(f"Spend total (each trial id once): {spend['total_usd']:.6f}.")
+    lines.append("")
+    lines.append(f"credit_baseline/history/ (spend only, not a scored arm): {history}.")
+    lines.append("")
+    lines.append("### Cost per arm")
+    lines.append("")
+    lines.append("Each trial id is charged to the first trials.jsonl in ledger order. History is omitted here.")
+    lines.append("")
+    arm_rows = [[row["arm"], row["kind"], row["trials"], f"{row['cost_usd']:.6f}"] for row in spend["arms"]]
+    lines.append(_table(["arm", "kind", "trials", "cost_usd"], arm_rows) if arm_rows else NA)
+    lines.extend([
+        "",
+        "## Null formula",
+        "",
+        "PROVISIONAL. Needs the Researcher's confirmation. Not defined in CREDIT_ASSIGNMENT.md or IDEATION.md.",
+        "",
+        "For a confirmation candidate, let X and Y be i.i.d. Binomial(n, p) with "
+        "p = fresh baseline passes / n_trials and n = n_trials. "
+        "q = P(X > Y) = (1 - P(X = Y)) / 2, and "
+        "P(X = Y) = sum_k C(n, k)^2 p^(2k) (1-p)^(2(n-k)).",
+        "",
+        "Headline expected null count = sum of q over Table 1 rows. "
+        "Cell expected null count = m * q. "
+        "Cell null rate = 1 - (1 - q)^m, treating that cell's m confirmation attempts as independent. "
+        "The headline null rate beside the cell count is the mean of those cell null rates. "
+        "The expected null count beside it is their sum: how many cells would show at least one confirmation.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _out_inside_run(run_dir: Path, out: Path) -> bool:
+    run_resolved = run_dir.resolve()
+    out_resolved = out.resolve()
+    return out_resolved == run_resolved or run_resolved in out_resolved.parents
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only reflection-loop report (markdown)")
+    parser.add_argument("--run", type=Path, required=True, help="finished run directory (not modified)")
+    parser.add_argument("--out", type=Path, help="write the markdown here (default: stdout). Refused inside --run")
+    args = parser.parse_args(argv)
+    run_dir = args.run
+    if not run_dir.is_dir():
+        raise SystemExit(f"run directory does not exist: {run_dir}")
+    if args.out is not None and _out_inside_run(run_dir, args.out):
+        raise SystemExit(f"refusing to write {args.out} inside the run directory")
+    text = render(assemble(run_dir))
+    if args.out is None:
+        print(text)
+    else:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text, encoding="utf-8")
+        print(json.dumps({"out": str(args.out), "bytes": len(text.encode("utf-8"))}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
