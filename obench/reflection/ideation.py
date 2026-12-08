@@ -1231,6 +1231,14 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
                "confirmation_code_commit": None, "confirmation_baseline_code_commit": None,
                "confirmed": None, "success": None, "alpha": None,
                "excluded": True, "exclude_reason": IMAGE_DIGEST_MISMATCH, "exclude_stage": "selection"}
+        # The row still counts as this cell's selection. confirm=top passes it through
+        # _confirm_top like any other selection row, so earlier candidates can be
+        # confirmed once the cell is complete. candidate stays null, so this row is
+        # not a winner and is not written again. confirm=all only records the row.
+        if mode == CONFIRM_TOP:
+            return _confirm_top(run_dir, base_cfg, proposal, row, executor, n_trials, spend_cap_usd, recorded,
+                                baseline_commit, confirm_k=k, workers=workers, ledger=ledger, frozen=frozen,
+                                supplied_frozen=frozen_images, expected_digest=expected)
         _append_result(run_dir, row)
         return row
     selection, sel_alpha = _stage("selection", baseline, sel_alt, n_trials)

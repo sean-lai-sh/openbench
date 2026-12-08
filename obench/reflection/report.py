@@ -183,6 +183,50 @@ def is_confirmation_stage(row: dict) -> bool:
     return bool(row.get("stopped_by_cap") and row.get("candidate") is True)
 
 
+def _confirmation_rows(results: list[dict]) -> list[dict]:
+    """Confirmation-stage rows, plus candidates a selection cap left unconfirmed.
+
+    ``confirm=top`` returns before ``_confirm_top`` when selection hits the cap,
+    so earlier candidates stay ``candidate`` true with confirmation fields null.
+    Those rows are unresolved, reason ``stopped_by_cap``, and stay in the
+    denominator. A selection cap has ``candidate`` null. A confirmation cap
+    keeps ``candidate`` true and is already a confirmation-stage row. The
+    reason is report-only; the result row on disk is not changed.
+    """
+    capped: set[str] = set()
+    for row in results:
+        if row.get("stopped_by_cap") and row.get("candidate") is not True:
+            name = _cell_name(row)
+            if name != NA:
+                capped.add(name)
+    rows: list[dict] = []
+    for row in results:
+        if is_confirmation_stage(row):
+            rows.append(row)
+            continue
+        if _cell_name(row) not in capped or row.get("candidate") is not True:
+            continue
+        if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP:
+            continue
+        if row.get("confirmation_run_dirs"):
+            continue
+        if row.get("confirmed") is True or row.get("confirmed") is False:
+            continue
+        if row.get("stopped_by_cap"):
+            continue
+        rows.append({**row, "unresolved_reason": "stopped_by_cap"})
+    return rows
+
+
+def _confirmed_label(row: dict) -> str:
+    """Confirmed cell. A selection cap's stranded candidates name the reason."""
+    text = row["confirmed"]
+    reason = row.get("unresolved_reason")
+    if isinstance(reason, str) and reason:
+        return f"{text} ({reason})"
+    return text
+
+
 def _draw_orders(run_dir: Path) -> dict[str, int]:
     doc = _read_json(run_dir / "credit_draw.json")
     orders: dict[str, int] = {}
@@ -550,7 +594,7 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
     baselines = _baselines(run_dir)
     orders = _draw_orders(run_dir)
     patch_counts = _accepted_patch_counts(run_dir)
-    stage = [row for row in (results or []) if is_confirmation_stage(row)]
+    stage = _confirmation_rows(results or [])
     by_cell: dict[str, list[dict]] = {}
     for row in stage:
         by_cell.setdefault(_cell_name(row), []).append(row)
@@ -592,6 +636,7 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
                 "confirmation_baseline": _rate_pair(row.get("confirmation_baseline_passes"), n),
                 "candidate": _yes_no(row.get("candidate")) if "candidate" in row else NA,
                 "confirmed": _confirmed_text(row),
+                "unresolved_reason": row.get("unresolved_reason"),
                 "fisher_p": _fmt_float(_number(row.get("confirmation_fisher_p")), 6),
                 "holm_within_cell": _fmt_float(local[rank - 1], 6),
                 "holm_across": _fmt_float(holm_all[idx], 6),
@@ -783,7 +828,7 @@ def render(doc: dict) -> str:
     body = [[
         row["cell"], row["parent_trial_id"], row["proposal_id"], row["patch_id"], row["duplicate_patch"],
         row["rank"], row["draw_order"], row["selection"], row["fresh_baseline"], row["confirmation"],
-        row["confirmation_baseline"], row["candidate"], row["confirmed"], row["fisher_p"],
+        row["confirmation_baseline"], row["candidate"], _confirmed_label(row), row["fisher_p"],
         row["holm_within_cell"], row["holm_across"], row["selection_gain"], row["confirmation_gain"],
         row["commit"], row["image_id"], row["image_matches_pin"], row["workers"], row["host_load"],
         row["runtime_ratio"],
