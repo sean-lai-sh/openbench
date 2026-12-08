@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch as mock_patch
 
 from obench.hardsuite import config as hs_config
@@ -259,7 +261,51 @@ class SelectionCapReport(unittest.TestCase):
         text = report.render(doc)
         self.assertIn("0 confirmed out of 2, unresolved 2", text)
         self.assertIn("unresolved (stopped_by_cap)", text)
+        self.assertIn("provisional because the cell never finished selection", text)
         self.assertNotIn(named["last"]["proposal_id"], text)
+
+    def test_a_capped_cell_keeps_only_the_top_confirm_k(self):
+        run = Path(tempfile.mkdtemp())
+        (run / "credit_baseline.json").write_text("{}", encoding="utf-8")
+        # Passes decide the rank. 4, 3, 2 are the top three; 1 is left out.
+        candidates = []
+        for index, passes in enumerate((1, 4, 3, 2)):
+            candidates.append({
+                "model": OPUS, "task": ELF, "parent_trial_id": f"parent-{index}",
+                "proposal_id": f"patch-{passes}", "alternative_index": index,
+                "draw_order": 1, "n_trials": 1, "candidate": True, "confirm": "top",
+                "confirm_k": 3, "confirm_skipped": None, "confirmed": None,
+                "selection_alt_passes": passes, "selection_baseline_passes": 0,
+            })
+        cap = {
+            "model": OPUS, "task": ELF, "parent_trial_id": "parent-cap",
+            "proposal_id": "patch-cap", "alternative_index": 9, "draw_order": 1,
+            "n_trials": 1, "candidate": None, "confirm": "top", "confirm_k": 3,
+            "confirm_skipped": None, "confirmed": None, "stopped_by_cap": True,
+            "stop_reason": "max_usd_per_cell",
+        }
+        (run / "ideation_results.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in [*candidates, cap]), encoding="utf-8")
+        doc = report.assemble(run)
+        top = [row["proposal_id"] for row in idn.top_candidates(candidates, 3)]
+        ranked = [row["proposal_id"] for row in sorted(candidates, key=idn._candidate_rank)[:3]]
+        self.assertEqual(top, ranked)
+        self.assertEqual(top, ["patch-4", "patch-3", "patch-2"])
+        self.assertEqual(doc["unresolved"], 3)
+        self.assertEqual(doc["confirmation_candidates"], 3)
+        self.assertEqual(doc["confirmed"], 0)
+        self.assertEqual([row["proposal_id"] for row in doc["table1"]], top)
+        self.assertTrue(all(row["confirmed"] == "unresolved" and row["unresolved_reason"] == "stopped_by_cap"
+                            for row in doc["table1"]))
+        self.assertNotIn("patch-1", {row["proposal_id"] for row in doc["table1"]})
+        stored = {row["proposal_id"]: row for row in rn.read_rows(run / "ideation_results.jsonl")}
+        self.assertIs(stored["patch-1"]["candidate"], True)
+        self.assertIsNone(stored["patch-1"]["confirm_skipped"])
+        self.assertNotIn("stopped_by_cap", stored["patch-1"])
+        text = report.render(doc)
+        self.assertIn("0 confirmed out of 3, unresolved 3", text)
+        self.assertIn("provisional because the cell never finished selection", text)
+        self.assertNotIn("patch-1", text)
 
 
 if __name__ == "__main__":

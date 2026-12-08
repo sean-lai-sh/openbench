@@ -190,15 +190,46 @@ def is_confirmation_stage(row: dict) -> bool:
     return bool(row.get("stopped_by_cap") and row.get("candidate") is True)
 
 
+def _recorded_confirm_k(rows: list[dict]) -> int:
+    """``confirm_k`` stored on the cell's result rows, else the default of 1."""
+    for row in rows:
+        k = row.get("confirm_k")
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            continue
+        return k
+    return idn.DEFAULT_CONFIRM_K
+
+
+def _stranded_by_selection_cap(row: dict, capped: set[str]) -> bool:
+    """A selection candidate whose confirmation never started because the cell capped.
+
+    The result row stays ``candidate`` true. This does not mark ``not_top``.
+    """
+    if _cell_name(row) not in capped or row.get("candidate") is not True:
+        return False
+    if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP:
+        return False
+    if row.get("confirmation_run_dirs"):
+        return False
+    if row.get("confirmed") is True or row.get("confirmed") is False:
+        return False
+    if row.get("stopped_by_cap"):
+        return False
+    return True
+
+
 def _confirmation_rows(results: list[dict]) -> list[dict]:
-    """Confirmation-stage rows, plus candidates a selection cap left unconfirmed.
+    """Confirmation-stage rows, plus the top ``confirm_k`` a selection cap left unconfirmed.
 
     ``confirm=top`` returns before ``_confirm_top`` when selection hits the cap,
     so earlier candidates stay ``candidate`` true with confirmation fields null.
-    Those rows are unresolved, reason ``stopped_by_cap``, and stay in the
-    denominator. A selection cap has ``candidate`` null. A confirmation cap
-    keeps ``candidate`` true and is already a confirmation-stage row. The
-    reason is report-only; the result row on disk is not changed.
+    Only the top ``confirm_k`` of those, ranked by ``ideation.top_candidates``,
+    are unresolved with reason ``stopped_by_cap`` and stay in the denominator.
+    The others stay out of Table 1, the same as ``not_top``. The ranking for a
+    capped cell is provisional because the cell never finished selection. A
+    selection cap has ``candidate`` null. A confirmation cap keeps ``candidate``
+    true and is already a confirmation-stage row. The reason is report-only;
+    the result row on disk is not changed.
     """
     capped: set[str] = set()
     for row in results:
@@ -206,22 +237,20 @@ def _confirmation_rows(results: list[dict]) -> list[dict]:
             name = _cell_name(row)
             if name != NA:
                 capped.add(name)
+    stranded: dict[str, list[dict]] = {}
+    for row in results:
+        if _stranded_by_selection_cap(row, capped):
+            stranded.setdefault(_cell_name(row), []).append(row)
+    chosen: set[int] = set()
+    for group in stranded.values():
+        for row in idn.top_candidates(group, _recorded_confirm_k(group)):
+            chosen.add(id(row))
     rows: list[dict] = []
     for row in results:
         if is_confirmation_stage(row):
             rows.append(row)
-            continue
-        if _cell_name(row) not in capped or row.get("candidate") is not True:
-            continue
-        if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP:
-            continue
-        if row.get("confirmation_run_dirs"):
-            continue
-        if row.get("confirmed") is True or row.get("confirmed") is False:
-            continue
-        if row.get("stopped_by_cap"):
-            continue
-        rows.append({**row, "unresolved_reason": "stopped_by_cap"})
+        elif id(row) in chosen:
+            rows.append({**row, "unresolved_reason": "stopped_by_cap"})
     return rows
 
 
@@ -857,6 +886,11 @@ def render(doc: dict) -> str:
         f"Holm family size: {doc['holm_family']}.",
         "",
     ])
+    if any(row.get("unresolved_reason") == "stopped_by_cap" for row in doc["table1"]):
+        lines.extend([
+            "The ranking for a capped cell is provisional because the cell never finished selection.",
+            "",
+        ])
     headers = [
         "cell", "parent trial id", "proposal id", "patch id", "duplicate patch", "rank", "draw order",
         "selection passes", "fresh baseline passes", "confirmation passes", "confirmation-baseline passes",
