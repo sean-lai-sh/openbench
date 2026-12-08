@@ -9,6 +9,13 @@ only the comparison table. Omitted, those ids are ``not available``.
 ``--image-record`` is the path of the saved package lists (``dpkg-query -W``,
 ``pip freeze``) and resolved base digests. Omitted, that path is ``not available``.
 
+A ``plan.json`` with no ``frozen_images`` (missing, null, or empty) prints
+that the run had no frozen image set, so the digest check before decide
+could only compare rows with each other. A frozen set prints the manifest
+path, its sha256, and the image count. The rebuild disclosure is printed
+only when that set is present or ``--pilot3-images`` or ``--image-record``
+is given.
+
 The report never writes inside the run directory. Missing inputs are the
 words ``not available``. The null count is the Researcher's formula
 (REPORT.md): q = P(X > Y) for i.i.d. binomial arms, summed over Table 1.
@@ -570,6 +577,37 @@ def _new_image_ids(run_dir: Path) -> dict[str, str]:
     return dict(sorted(found.items()))
 
 
+def _frozen_image_sets(run_dir: Path) -> list[dict]:
+    """Distinct non-empty ``plan.json`` ``frozen_images`` records.
+
+    Missing, null, and empty records (no image map) are omitted. Each item
+    is the manifest path, its sha256, and the image count.
+    """
+    found: list[dict] = []
+    seen: set[tuple] = set()
+    for plan_path in sorted(run_dir.rglob("plan.json")):
+        plan = _read_json(plan_path)
+        record = plan.get("frozen_images") if isinstance(plan, dict) else None
+        if not isinstance(record, dict) or not record:
+            continue
+        images = record.get("images")
+        if not isinstance(images, dict) or not images:
+            continue
+        path = record.get("path")
+        sha = record.get("sha256")
+        item = {
+            "path": path if isinstance(path, str) and path else None,
+            "sha256": sha if isinstance(sha, str) and sha else None,
+            "count": len(images),
+        }
+        key = (item["path"], item["sha256"], item["count"])
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(item)
+    return found
+
+
 def _excluded_pairs(results: list[dict] | None) -> list[dict]:
     pairs = []
     for row in results or []:
@@ -756,6 +794,7 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
         "holm_family": family,
         "pilot3_images": pilot3_images,
         "new_images": _new_image_ids(run_dir),
+        "frozen_images": _frozen_image_sets(run_dir),
         "image_record": image_record,
         "excluded_pairs": _excluded_pairs(results),
     }
@@ -937,18 +976,39 @@ def render(doc: dict) -> str:
     return "\n".join(lines)
 
 
+def _frozen_set_line(item: dict) -> str:
+    path = item.get("path") if isinstance(item.get("path"), str) and item.get("path") else NA
+    sha = item.get("sha256") if isinstance(item.get("sha256"), str) and item.get("sha256") else NA
+    count = item.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        count_text, noun = NA, "images"
+    else:
+        count_text, noun = str(count), "image" if count == 1 else "images"
+    return f"Frozen image set: manifest path `{path}`, sha256 `{sha}`, {count_text} {noun}."
+
+
 def _image_section(doc: dict) -> list[str]:
-    """Pilot-3 ids beside this run's ids, the rebuild disclosure, and excluded pairs."""
-    record = doc.get("image_record")
-    record_text = f"`{record}`" if isinstance(record, str) and record else NA
-    lines = [
-        "## Images",
-        "",
-        "Images were rebuilt on the new project with unpinned apt-get/pip installs and base images "
-        "pulled by tag. Installed package lists (dpkg-query -W, pip freeze) and resolved base digests "
-        f"are saved alongside the image digest record: {record_text}.",
-        "",
-    ]
+    """Frozen-set status, the rebuild disclosure when it applies, pilot-3 ids, and excluded pairs."""
+    lines = ["## Images", ""]
+    frozen = doc.get("frozen_images") if isinstance(doc.get("frozen_images"), list) else []
+    if frozen:
+        for item in frozen:
+            lines.append(_frozen_set_line(item))
+    else:
+        lines.append(
+            "This run had no frozen image set, so the digest check before decide "
+            "could only compare rows with each other."
+        )
+    lines.append("")
+    if frozen or doc.get("pilot3_images") is not None or doc.get("image_record") is not None:
+        record = doc.get("image_record")
+        record_text = f"`{record}`" if isinstance(record, str) and record else NA
+        lines.extend([
+            "Images were rebuilt on the new project with unpinned apt-get/pip installs and base images "
+            "pulled by tag. Installed package lists (dpkg-query -W, pip freeze) and resolved base digests "
+            f"are saved alongside the image digest record: {record_text}.",
+            "",
+        ])
     pilot3 = doc.get("pilot3_images")
     new = doc.get("new_images") if isinstance(doc.get("new_images"), dict) else {}
     if pilot3 is None and not new:

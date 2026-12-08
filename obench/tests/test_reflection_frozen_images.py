@@ -345,6 +345,74 @@ class ReportImages(unittest.TestCase):
         self.assertIn("selection", text)
         self.assertIn("patch-1", text)
 
+    def _bare(self) -> Path:
+        run = Path(tempfile.mkdtemp())
+        (run / "credit_baseline.json").write_text("{}", encoding="utf-8")
+        return run
+
+    def test_no_frozen_image_set_names_the_gap_and_omits_the_rebuild_disclosure(self):
+        text = report.render(report.assemble(self._bare()))
+        self.assertIn("no frozen image set", text)
+        self.assertIn("compare rows with each other", text)
+        self.assertNotIn("unpinned apt-get/pip", text)
+        self.assertNotIn("dpkg-query -W", text)
+
+    def test_null_or_empty_frozen_images_is_no_frozen_image_set(self):
+        records = (
+            None,
+            {},
+            {"path": "/tmp/frozen-images.json", "sha256": "abc", "images": {}},
+        )
+        for record in records:
+            run = self._bare()
+            plan_dir = run / "credit_baseline" / "runs" / "cell"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "plan.json").write_text(
+                json.dumps({"frozen_images": record}) + "\n", encoding="utf-8")
+            text = report.render(report.assemble(run))
+            self.assertIn("no frozen image set", text, record)
+            self.assertNotIn("unpinned apt-get/pip", text, record)
+            self.assertNotIn("/tmp/frozen-images.json", text, record)
+
+    def test_frozen_images_prints_path_sha256_and_count_with_the_disclosure(self):
+        run = self._run()
+        other = run / "credit_baseline" / "runs" / "other"
+        other.mkdir()
+        (other / "plan.json").write_text(
+            (run / "credit_baseline" / "runs" / "cell" / "plan.json").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        text = report.render(report.assemble(run))
+        line = "Frozen image set: manifest path `/tmp/frozen-images.json`, sha256 `abc`, 1 image."
+        self.assertEqual(text.count(line), 1)
+        self.assertIn("unpinned apt-get/pip", text)
+        self.assertNotIn("no frozen image set", text)
+
+    def test_image_count_is_the_number_of_frozen_images(self):
+        run = self._bare()
+        images = {
+            REF: {"ref": REF, "id": NEW, "digest": NEW},
+            "other:pinned": {"ref": "other:pinned", "id": OLD, "digest": OLD},
+        }
+        (run / "plan.json").write_text(json.dumps({
+            "frozen_images": {"path": "/tmp/frozen-images.json", "sha256": "deadbeef", "images": images},
+        }), encoding="utf-8")
+        text = report.render(report.assemble(run))
+        self.assertIn(
+            "Frozen image set: manifest path `/tmp/frozen-images.json`, sha256 `deadbeef`, 2 images.",
+            text)
+        self.assertIn("unpinned apt-get/pip", text)
+        self.assertNotIn("no frozen image set", text)
+
+    def test_image_flags_keep_the_disclosure_when_the_run_has_no_frozen_set(self):
+        run = self._bare()
+        for kwargs in (
+            {"pilot3_images": {REF: OLD}},
+            {"image_record": "/tmp/image-packages.json"},
+        ):
+            text = report.render(report.assemble(run, **kwargs))
+            self.assertIn("no frozen image set", text, kwargs)
+            self.assertIn("unpinned apt-get/pip", text, kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()
