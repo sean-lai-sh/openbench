@@ -1,6 +1,13 @@
 """Read-only markdown report for a finished reflection-loop run.
 
     python3 -m obench.reflection.report --run <run dir> [--out report.md]
+    python3 -m obench.reflection.report --run <run dir> --pilot3-images pilot3-images.json --image-record image-packages.json
+
+``--pilot3-images`` is a JSON object mapping an image ref to the pilot-3 local
+id (``sha256:`` plus 64 hex digits), same shape as ``--frozen-images``. It is
+only the comparison table. Omitted, those ids are ``not available``.
+``--image-record`` is the path of the saved package lists (``dpkg-query -W``,
+``pip freeze``) and resolved base digests. Omitted, that path is ``not available``.
 
 The report never writes inside the run directory. Missing inputs are the
 words ``not available``. The null count is the Researcher's formula
@@ -478,7 +485,65 @@ def _metadata(run_dir: Path, row: dict, baseline: dict | None) -> dict:
     }
 
 
-def assemble(run_dir: Path) -> dict:
+def _new_image_ids(run_dir: Path) -> dict[str, str]:
+    """Local ids this run froze or actually ran. Pilot-3 ids are not read here."""
+    found: dict[str, str] = {}
+    frozen = False
+    for plan_path in sorted(run_dir.rglob("plan.json")):
+        plan = _read_json(plan_path)
+        record = plan.get("frozen_images") if isinstance(plan, dict) else None
+        images = record.get("images") if isinstance(record, dict) else None
+        if not isinstance(images, dict):
+            continue
+        frozen = True
+        for ref, rec in images.items():
+            image_id = rec.get("id") if isinstance(rec, dict) else None
+            if isinstance(ref, str) and isinstance(image_id, str) and image_id:
+                found[ref] = image_id
+    if frozen:
+        return dict(sorted(found.items()))
+    for root_name in ("credit_baseline", "ideation"):
+        root = run_dir / root_name
+        if not root.is_dir():
+            continue
+        for trials in sorted(root.rglob("trials.jsonl")):
+            for row in rn.read_rows(trials):
+                ref = row.get("image_ref")
+                digest = row.get("image_digest")
+                if not isinstance(digest, str) or not digest:
+                    digest = row.get("image_id")
+                if isinstance(ref, str) and ref and isinstance(digest, str) and digest:
+                    found.setdefault(ref, digest)
+    manifest = _read_json(run_dir / "credit_baseline.json")
+    if isinstance(manifest, dict):
+        for row in manifest.values():
+            image = row.get("image") if isinstance(row, dict) and isinstance(row.get("image"), dict) else None
+            if not image:
+                continue
+            ref, image_id = image.get("ref"), image.get("id")
+            if isinstance(ref, str) and ref and isinstance(image_id, str) and image_id:
+                found.setdefault(ref, image_id)
+    return dict(sorted(found.items()))
+
+
+def _excluded_pairs(results: list[dict] | None) -> list[dict]:
+    pairs = []
+    for row in results or []:
+        reason = row.get("exclude_reason")
+        if not isinstance(reason, str) or not reason:
+            continue
+        proposal = row.get("proposal_id")
+        stage = row.get("exclude_stage")
+        pairs.append({
+            "cell": _cell_name(row),
+            "proposal_id": proposal if isinstance(proposal, str) and proposal else NA,
+            "stage": stage if isinstance(stage, str) and stage else NA,
+            "reason": reason,
+        })
+    return pairs
+
+
+def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str | None = None) -> dict:
     """Structured report. Reads the run directory and writes nothing."""
     run_dir = Path(run_dir)
     results = rn.read_rows(run_dir / "ideation_results.jsonl") if (run_dir / "ideation_results.jsonl").is_file() else None
@@ -644,6 +709,10 @@ def assemble(run_dir: Path) -> dict:
         "cap_stops": _cap_stops(baselines, results or []),
         "recorded_set_aside": None if not baselines else sum(recorded_set_aside) if len(recorded_set_aside) == len(baselines) else None,
         "holm_family": family,
+        "pilot3_images": pilot3_images,
+        "new_images": _new_image_ids(run_dir),
+        "image_record": image_record,
+        "excluded_pairs": _excluded_pairs(results),
     }
 
 
@@ -693,6 +762,9 @@ def render(doc: dict) -> str:
         "arms are a fresh sample, independent of selection; the k candidates in a cell are "
         "treated as independent unless the cell's Table 1 rows share a patch.",
         "",
+    ]
+    lines.extend(_image_section(doc))
+    lines.extend([
         "## Table 1. Confirmation-stage candidates",
         "",
         "One row per candidate that entered confirmation. Patch id is `proposal_id`, the "
@@ -700,7 +772,7 @@ def render(doc: dict) -> str:
         "",
         f"Holm family size: {doc['holm_family']}.",
         "",
-    ]
+    ])
     headers = [
         "cell", "parent trial id", "proposal id", "patch id", "duplicate patch", "rank", "draw order",
         "selection passes", "fresh baseline passes", "confirmation passes", "confirmation-baseline passes",
@@ -820,6 +892,48 @@ def render(doc: dict) -> str:
     return "\n".join(lines)
 
 
+def _image_section(doc: dict) -> list[str]:
+    """Pilot-3 ids beside this run's ids, the rebuild disclosure, and excluded pairs."""
+    record = doc.get("image_record")
+    record_text = f"`{record}`" if isinstance(record, str) and record else NA
+    lines = [
+        "## Images",
+        "",
+        "Images were rebuilt on the new project with unpinned apt-get/pip installs and base images "
+        "pulled by tag. Installed package lists (dpkg-query -W, pip freeze) and resolved base digests "
+        f"are saved alongside the image digest record: {record_text}.",
+        "",
+    ]
+    pilot3 = doc.get("pilot3_images")
+    new = doc.get("new_images") if isinstance(doc.get("new_images"), dict) else {}
+    if pilot3 is None and not new:
+        lines.append(f"Pilot-3 image ids: {NA}.")
+        lines.append("")
+    else:
+        refs = sorted(set(new) | (set(pilot3) if isinstance(pilot3, dict) else set()))
+        body = []
+        for ref in refs:
+            if isinstance(pilot3, dict):
+                old = pilot3.get(ref)
+                old_text = old if isinstance(old, str) and old else NA
+            else:
+                old_text = NA
+            body.append([ref, old_text, new.get(ref) or NA])
+        lines.append(_table(["image", "pilot-3 id", "new id"], body))
+        lines.append("")
+    lines.extend(["## Excluded pairs", ""])
+    pairs = doc.get("excluded_pairs") or []
+    if not pairs:
+        lines.append("none")
+    else:
+        lines.append(_table(
+            ["cell", "proposal id", "stage", "reason"],
+            [[row["cell"], row["proposal_id"], row["stage"], row["reason"]] for row in pairs],
+        ))
+    lines.append("")
+    return lines
+
+
 def _out_inside_run(run_dir: Path, out: Path) -> bool:
     run_resolved = run_dir.resolve()
     out_resolved = out.resolve()
@@ -830,13 +944,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only reflection-loop report (markdown)")
     parser.add_argument("--run", type=Path, required=True, help="finished run directory (not modified)")
     parser.add_argument("--out", type=Path, help="write the markdown here (default: stdout). Refused inside --run")
+    parser.add_argument("--pilot3-images", type=Path, default=None,
+                        help="JSON object mapping image ref to the pilot-3 local id (sha256: + 64 hex). "
+                             "Comparison table only; never a pin. Omitted: pilot-3 ids are not available.")
+    parser.add_argument("--image-record", type=Path, default=None,
+                        help="Path of the saved package lists (dpkg-query -W, pip freeze) and resolved base "
+                             "digests. Omitted: the report prints not available.")
     args = parser.parse_args(argv)
     run_dir = args.run
     if not run_dir.is_dir():
         raise SystemExit(f"run directory does not exist: {run_dir}")
     if args.out is not None and _out_inside_run(run_dir, args.out):
         raise SystemExit(f"refusing to write {args.out} inside the run directory")
-    text = render(assemble(run_dir))
+    pilot3 = None
+    if args.pilot3_images is not None:
+        from obench.reflection.runner import load_frozen_images
+        pilot3 = load_frozen_images(args.pilot3_images, kind="pilot-3 image manifest")["ids"]
+    record = str(args.image_record) if args.image_record is not None else None
+    text = render(assemble(run_dir, pilot3_images=pilot3, image_record=record))
     if args.out is None:
         print(text)
     else:

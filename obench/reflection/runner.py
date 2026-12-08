@@ -26,7 +26,9 @@ On resume, ``--retry-infra`` re-runs infrastructure-error trials (a new row with
 slot has a settled outcome or has been re-run 3 times. Settled means passed,
 failed, refused, or blocked. Re-runs use the same cross-model schedule as
 ordinary trials. ``plan.json`` records the git commit and host; a resume on
-another commit or machine is refused.
+another commit or machine is refused. With ``--frozen-images``, ``plan.json``
+also records that manifest's path, sha256, and every image ref, local id, and
+digest (the local id). A later resume whose file hash differs is refused.
 
 Layout (all paths in rows are relative to the run directory, so tables can be
 committed after scrubbing)::
@@ -248,6 +250,140 @@ class RunConfig:
 def host_name() -> str:
     """VM / host identity recorded in ``plan.json`` and checked on resume."""
     return socket.gethostname()
+
+
+def local_image_digest(image_id) -> str | None:
+    """The trial's local image id (``sha256:...``), or null when none was recorded.
+
+    Reflection images are local builds and have no registry digest. The digest
+    is the same id ``image_id`` already stores. This never invents one.
+    """
+    if isinstance(image_id, str) and image_id:
+        return image_id
+    return None
+
+
+def _is_sha256_id(value) -> bool:
+    if not isinstance(value, str) or len(value) != 71 or not value.startswith("sha256:"):
+        return False
+    return all(c in "0123456789abcdef" for c in value[7:])
+
+
+def load_frozen_images(path: Path, *, kind: str = "frozen image manifest") -> dict:
+    """Read an image-id manifest once.
+
+    The file is a JSON object mapping an image ref to its local image id,
+    ``sha256:`` plus 64 lowercase hex digits::
+
+        {"h1-env:1027-strace": "sha256:<64 hex>",
+         "openbench-tb2-extract-elf:pinned": "sha256:<64 hex>"}
+
+    Returns ``{path, sha256, ids}``. ``sha256`` is the hash of the file bytes.
+    ``path`` is the absolute path. No hostnames.
+    """
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise RunnerError(f"cannot read {kind} {path}: {exc}") from exc
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunnerError(f"{kind} {path} is not a JSON object") from exc
+    if not isinstance(doc, dict) or not doc:
+        raise RunnerError(f"{kind} {path} must map image refs to sha256 ids")
+    ids = {}
+    for ref, image_id in doc.items():
+        if not isinstance(ref, str) or not ref or ref.strip() != ref:
+            raise RunnerError(f"{kind} {path} has an empty image ref")
+        if not _is_sha256_id(image_id):
+            raise RunnerError(f"{kind} {path}: {ref} must be a local image id "
+                              f"sha256:<64 hex>, got {image_id!r}")
+        ids[ref] = image_id
+    return {"path": str(path.resolve()), "sha256": hashlib.sha256(data).hexdigest(), "ids": dict(sorted(ids.items()))}
+
+
+def frozen_plan_record(loaded: dict) -> dict:
+    """The ``plan.json`` ``frozen_images`` object: path, sha256, and every image.
+
+    ``digest`` is the local id. No hostnames.
+    """
+    images = {ref: {"ref": ref, "id": image_id, "digest": image_id}
+              for ref, image_id in sorted(loaded["ids"].items())}
+    return {"path": loaded.get("path"), "sha256": loaded.get("sha256"), "images": images}
+
+
+def as_loaded_frozen(frozen: dict | None) -> dict | None:
+    """A loaded manifest or a ``plan.json`` record, as ``{path, sha256, ids}``."""
+    if not isinstance(frozen, dict):
+        return None
+    if isinstance(frozen.get("ids"), dict) and "images" not in frozen:
+        return frozen
+    images = frozen.get("images") if isinstance(frozen.get("images"), dict) else {}
+    ids = {}
+    for ref, rec in images.items():
+        image_id = rec.get("id") if isinstance(rec, dict) else None
+        if isinstance(ref, str) and isinstance(image_id, str) and image_id:
+            ids[ref] = image_id
+    return {"path": frozen.get("path"), "sha256": frozen.get("sha256"), "ids": ids}
+
+
+def frozen_image_id(frozen: dict, ref: str | None) -> str:
+    """The frozen local id for ``ref``. Missing from ``plan.json`` refuses."""
+    loaded = as_loaded_frozen(frozen) or {}
+    image_id = (loaded.get("ids") or {}).get(ref)
+    if not isinstance(image_id, str) or not image_id:
+        raise RunnerError(f"image {ref} is not in plan.json frozen images; refusing to re-pin")
+    return image_id
+
+
+def verify_frozen_file(frozen: dict | None, supplied: dict | None = None) -> dict | None:
+    """``plan.json`` stays the reference after the manifest is read at plan time.
+
+    A supplied manifest whose sha256 differs, or the file at the recorded path
+    when its bytes no longer hash to the recorded sha256, refuses. The ids
+    returned are the ones already in ``frozen``, not a fresh read of the file.
+    """
+    if frozen is None:
+        if supplied is not None:
+            raise RunnerError("plan.json has no frozen image manifest; refusing to pin from "
+                              "a manifest the baseline did not record")
+        return None
+    recorded = frozen.get("sha256")
+    if not isinstance(recorded, str) or not recorded:
+        raise RunnerError("plan.json frozen image manifest has no sha256; refusing to re-pin")
+    if supplied is not None and supplied.get("sha256") != recorded:
+        raise RunnerError(f"frozen image manifest sha256 {supplied.get('sha256')} != "
+                          f"plan.json {recorded}; refusing to re-pin")
+    path = frozen.get("path")
+    if isinstance(path, str) and path and Path(path).is_file():
+        current = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if current != recorded:
+            raise RunnerError(f"frozen image manifest sha256 {current} != plan.json {recorded}; "
+                              "refusing to re-pin")
+    return frozen
+
+
+def check_reported_frozen(cell: str, child: Path, frozen: dict | None) -> None:
+    """A reported image id must be ``plan.json``'s frozen id for that ref.
+
+    Rows that recorded no image are not raised here; the digest gate treats a
+    null digest as a mismatch. Without a frozen manifest this is a no-op.
+    """
+    if not frozen:
+        return
+    images = as_loaded_frozen(frozen)
+    ids = (images or {}).get("ids") or {}
+    for row in read_rows(Path(child) / "trials.jsonl"):
+        ref, image_id = row.get("image_ref"), row.get("image_id")
+        if not isinstance(ref, str) or not ref or not isinstance(image_id, str) or not image_id:
+            raise RunnerError(f"{cell}: a trial recorded no image id; refusing to re-pin")
+        want = ids.get(ref)
+        if not isinstance(want, str) or not want:
+            raise RunnerError(f"{cell}: image {ref} is not in plan.json frozen images; refusing to re-pin")
+        if image_id != want:
+            raise RunnerError(f"{cell}: image {ref} is {image_id}, not plan.json frozen id {want}; "
+                              "refusing to re-pin")
 
 
 def code_commit(root: Path | None = None) -> dict:
@@ -542,13 +678,17 @@ def infra_retry_reason(exhausted: list[dict]) -> str | None:
 
 class Runner:
     def __init__(self, config: RunConfig, run_dir: Path, executor: Executor, suites_dir: Path | None = None,
-                 workers: int | None = None, ledger: SpendLedger | None = None):
+                 workers: int | None = None, ledger: SpendLedger | None = None,
+                 frozen_images: dict | None = None):
         if workers is not None:  # CLI --workers; part of the config, so a resume with another value is refused
             from dataclasses import replace as _replace
             config = _replace(config, workers=workers)
         config.validate()
         self.config, self.executor, self.workers = config, executor, config.workers
         self.ledger = ledger
+        # Loaded once by the caller ({path, sha256, ids}). plan.json keeps this
+        # record; a later command does not adopt a re-read of the file.
+        self.frozen_images = as_loaded_frozen(frozen_images) if frozen_images else None
         if hasattr(executor, "set_run_context"):  # the executor records it on every cell too
             executor.set_run_context({"run_id": config.run_id, "workers": config.workers})
         import threading
@@ -709,19 +849,34 @@ class Runner:
             problems.append(f"git commit {self.code.get('commit')} != plan.json {recorded_commit}")
         if recorded_host and recorded_host != host_name():
             problems.append(f"host {host_name()!r} != plan.json {recorded_host!r}")
+        # The frozen manifest hash is not overridable. plan.json is the reference.
+        recorded_frozen = previous.get("frozen_images")
+        if isinstance(recorded_frozen, dict) or self.frozen_images is not None:
+            try:
+                verify_frozen_file(recorded_frozen if isinstance(recorded_frozen, dict) else None,
+                                   self.frozen_images)
+            except RunnerError as exc:
+                raise RunnerError(f"refusing to resume {self.run_dir}: {exc}") from None
         if problems and not allow_mismatch:
             raise RunnerError(f"refusing to resume {self.run_dir}: " + "; ".join(problems)
                               + ". Pass --allow-plan-mismatch to override.")
 
     def _write_plan(self, previous: dict | None, cutoff: float, isolation) -> None:
         # Keep the recorded commit and host once they exist. Fill host when an older plan lacks it.
+        # The frozen manifest is read once, here, and then plan.json is the reference.
         code = (previous or {}).get("code") or self.code
         host = (previous or {}).get("host") or host_name()
-        _write_json(self.run_dir / "plan.json", {"config": asdict(self.config), "cutoff": cutoff, "code": code,
-                                                 "host": host, "isolation": isolation,
-                                                 "workers": self.workers, "host_cpus": os.cpu_count(),
-                                                 "smoke_compaction": vm.smoke_compaction_profile(self.config.smoke_compaction),
-                                                 "preflight": self.preflight(), "written_at": _now()})
+        plan = {"config": asdict(self.config), "cutoff": cutoff, "code": code,
+                "host": host, "isolation": isolation,
+                "workers": self.workers, "host_cpus": os.cpu_count(),
+                "smoke_compaction": vm.smoke_compaction_profile(self.config.smoke_compaction),
+                "preflight": self.preflight(), "written_at": _now()}
+        frozen = (previous or {}).get("frozen_images")
+        if frozen is None and self.frozen_images is not None:
+            frozen = frozen_plan_record(self.frozen_images)
+        if isinstance(frozen, dict):
+            plan["frozen_images"] = frozen
+        _write_json(self.run_dir / "plan.json", plan)
 
     def run(self, *, acknowledge_alerts: tuple = (), retry_infra: bool = False,
             allow_plan_mismatch: bool = False) -> dict:
@@ -911,6 +1066,8 @@ class Runner:
                "host_load": {"start": load_start, "end": _load(), "cpus": os.cpu_count()},
                "image_ref": (result.image or {}).get("ref"), "image_id": (result.image or {}).get("id"),
                "image_matches_pin": (result.image or {}).get("matches_pin"),
+               "image_digest": local_image_digest((result.image or {}).get("id")),
+               "agent_image_digest": local_image_digest((result.image or {}).get("id")),
                "thinking_setting": result.thinking_setting, "thinking_tokens_per_step": result.thinking_tokens_per_step,
                "thinking_tokens_status": result.thinking_tokens_status, "trace": result.trace, "wire": result.wire,
                "trial_dir": spec.trial_dir, "retry_of": spec.retry_of, "attempt": spec.attempt,

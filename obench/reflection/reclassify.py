@@ -16,7 +16,8 @@ what's needed:
   ``provider_blocked``. Records from before the field existed are recognised when
   every answered main call came back empty (``inferred: true``).
 - Every row gets the new covariate and image fields: ``retried_4xx``,
-  ``image_ref``, ``image_id``, ``image_matches_pin``.
+  ``image_ref``, ``image_id``, ``image_matches_pin``, ``image_digest``,
+  ``agent_image_digest``. The two digests are the local image id.
 
 Old ``upstream_4xx`` trials have no ``cell.json`` (it was written after the
 4xx check), so it isn't recorded whether OpenCode finished or timed out. The
@@ -44,7 +45,7 @@ from pathlib import Path
 
 from obench.hardsuite.suite import resolve
 from obench.reflection import trace as tr
-from obench.reflection.runner import RunConfig, Runner, TrialSpec, code_commit, read_rows
+from obench.reflection.runner import RunConfig, Runner, TrialSpec, code_commit, local_image_digest, read_rows
 from obench.reflection.cell_executor import wire_cost
 from obench.reflection.wire_proxy import classify_4xx, provider_blocked
 
@@ -126,8 +127,10 @@ def reclassify(run_dir: Path, executor, apply: bool = False, suites_dir: Path | 
             t = task or executor._task(spec)
             t = dict(t, image=cell.get("image", t["image"]), image_pin=cell.get("image_pin"))
             image = executor.image_record(t)
+        digest = local_image_digest(image.get("id"))
         new.update({"retried_4xx": fours["retried"], "image_ref": image["ref"], "image_id": image["id"],
-                    "image_matches_pin": image["matches_pin"]})
+                    "image_matches_pin": image["matches_pin"],
+                    "image_digest": digest, "agent_image_digest": digest})
         if new.get("cost_usd") is None and wires:
             # rows from before 2026-11-17 (e.g. pilot timeouts) had cost null whenever one call was unpriced: the
             # cost is recomputed from wire.jsonl so it counts toward spend

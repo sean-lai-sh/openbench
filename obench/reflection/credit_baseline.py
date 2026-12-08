@@ -6,7 +6,13 @@ a new baseline for each of those cells at the current checkout, then
 
 The image is the one recorded on the cell's original trials (``image_ref``,
 ``image_id``, ``image_matches_pin``). It is passed through as
-``recorded_image`` and is not re-pinned. The smoke-compaction knob is off,
+``recorded_image`` and is not re-pinned. ``--frozen-images`` is the only
+switch that pins to a different id: a JSON object mapping each image ref to
+its frozen local id (``sha256:`` plus 64 hex digits). That file is read once,
+stored on ``plan.json`` (path, sha256, and every ref, id, and digest), and the
+cell's local id must match its frozen id. Pilot-3 ids are not a pin once the
+manifest is supplied. Without the flag, a different local id still refuses.
+The smoke-compaction knob is off,
 including when ``OBENCH_SMOKE_COMPACTION`` is set. ``EXCLUDED`` and ``NO_ROWS``
 cells are not run.
 
@@ -19,6 +25,7 @@ The pilot ``summary.jsonl`` row is not a fallback.
 
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> [--n-trials 30]
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--workers N]
+    python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> --frozen-images frozen-images.json
 
 ``--max-usd`` is the invocation total. ``--max-usd-per-cell`` is the runner's
 ``spend_cap_usd`` check for one ``(model, task)`` cell. Both are optional and
@@ -77,6 +84,18 @@ def recorded_image(cell: str, rows: list[dict]) -> dict:
     if matches not in (True, False, None):
         raise BaselineError(f"{cell}: recorded image_matches_pin must be true, false, or null, got {matches!r}")
     return {"ref": ref, "id": image_id, "matches_pin": matches}
+
+
+def pin_frozen(cell: str, image: dict, frozen: dict) -> dict:
+    """Use the manifest id for this ref. The pilot-3 id is not the pin.
+
+    ``matches_pin`` is kept. A ref the manifest does not list refuses.
+    """
+    ids = frozen.get("ids") if isinstance(frozen.get("ids"), dict) else {}
+    ref = image.get("ref")
+    if not isinstance(ref, str) or ref not in ids:
+        raise BaselineError(f"{cell}: image {ref} is not in the frozen image manifest; refusing to re-pin")
+    return {"ref": ref, "id": ids[ref], "matches_pin": image.get("matches_pin")}
 
 
 def _admitted(run_dir: Path, cells: list[str], max_set_aside: int) -> list[dict]:
@@ -267,7 +286,8 @@ def _stopped_baseline_row(cell: str, model: str, task: str, image: dict, summary
 
 
 def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: rn.Executor,
-             n_trials: int, workers: int = 1, ledger: rn.SpendLedger | None = None) -> tuple[dict, Path]:
+             n_trials: int, workers: int = 1, ledger: rn.SpendLedger | None = None,
+             frozen_images: dict | None = None) -> tuple[dict, Path]:
     """Run into ``<slug>.incoming``. The caller publishes it.
 
     A cap stop is not an error: the rows already written stay, and the manifest
@@ -290,8 +310,11 @@ def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: r
     })
     try:
         with rn.arm_lock() as lock:
-            status = rn.Runner(cfg, staging, executor, workers=workers, ledger=ledger).run()
+            status = rn.Runner(cfg, staging, executor, workers=workers, ledger=ledger,
+                               frozen_images=frozen_images).run()
             rn.stamp_arm_lock(staging, lock, ledger)
+        if frozen_images is not None:
+            rn.check_reported_frozen(cell, staging, frozen_images)
         _check_fresh_image(cell, staging, image)
         plan = json.loads((staging / "plan.json").read_text(encoding="utf-8"))
         matches = [row for row in rn.read_rows(staging / "summary.jsonl")
@@ -314,7 +337,8 @@ def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: r
 
 def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_trials: int = rn.N_TRIALS,
                   max_set_aside: int = MAX_SET_ASIDE, max_usd: float | None = None,
-                  max_usd_per_cell: float | None = None, workers: int = 1) -> dict[str, dict]:
+                  max_usd_per_cell: float | None = None, workers: int = 1,
+                  frozen_images: dict | None = None) -> dict[str, dict]:
     """Run one fresh baseline per admitted cell and write ``credit_baseline.json``.
 
     The executor's smoke-compaction knob is forced off for the call and restored
@@ -345,7 +369,10 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
         if item["patch_id"] is not None:
             raise BaselineError(
                 f"{item['cell']}: fresh baseline runs the unpatched cell; a patched cell is not baselined here")
-        prepared.append((item, recorded_image(item["cell"], item["rows"])))
+        image = recorded_image(item["cell"], item["rows"])
+        if frozen_images is not None:
+            image = pin_frozen(item["cell"], image, frozen_images)
+        prepared.append((item, image))
     ledger = None
     if max_usd is not None or max_usd_per_cell is not None:
         ledger = rn.SpendLedger(max_usd=max_usd, max_usd_per_cell=max_usd_per_cell)
@@ -361,7 +388,8 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
             if capped:
                 skipped_for_cap.append(item["cell"])
                 continue
-            row, staging = _run_one(run_dir, base_cfg, item, image, executor, n_trials, workers, ledger)
+            row, staging = _run_one(run_dir, base_cfg, item, image, executor, n_trials, workers, ledger,
+                                    frozen_images)
             staged.append((item["cell"], row, staging))
             if ledger is not None and ledger.invocation_stop == "max_usd":
                 capped = True
@@ -486,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="--live: agent image for tasks that name none (openbench-tb-hard)")
     parser.add_argument("--use-image-tag", action="store_true",
                         help="--live: when a task.toml digest ref isn't on this host, run its docker_image_tag (recorded)")
+    parser.add_argument("--frozen-images", type=Path, default=None,
+                        help="JSON object mapping image ref to frozen local id (sha256: + 64 hex). "
+                             "Read once and stored on plan.json. Each cell's local id must match. "
+                             "Without this flag the pilot-3 id stays the pin.")
     args = parser.parse_args(argv)
     if isinstance(args.n_trials, bool) or args.n_trials < 1:
         raise SystemExit("n-trials must be a positive integer")
@@ -494,11 +526,16 @@ def main(argv: list[str] | None = None) -> int:
         executor = rn.FixtureExecutor({tuple(k.split("|", 1)): int(v) for k, v in raw.items()})
     else:
         executor = _live_executor(args)
+    frozen = rn.load_frozen_images(args.frozen_images) if args.frozen_images is not None else None
     try:
+        # Omit the keyword when the flag is absent so a caller of the old
+        # signature still runs. The flag is the only thing that changes the pin.
+        extra = {"frozen_images": frozen} if frozen is not None else {}
         manifests = run_baselines(
             args.run, draw.load_cells(args.cells), executor, n_trials=args.n_trials,
             max_set_aside=MAX_SET_ASIDE if args.max_set_aside is None else args.max_set_aside,
-            max_usd=args.max_usd, max_usd_per_cell=args.max_usd_per_cell, workers=args.workers)
+            max_usd=args.max_usd, max_usd_per_cell=args.max_usd_per_cell, workers=args.workers,
+            **extra)
     except (BaselineError, rn.RunnerError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     stopped = {name: {"stop_reason": rec.get("stop_reason"), "cell": rec.get("stop_cell") or name,
