@@ -124,6 +124,30 @@ class FakeTrialDocker:
         return 0, False
 
 
+class CreateTrackingDocker(FakeTrialDocker):
+    """Records the ``docker create`` that hydration starts with.
+
+    ``raise_on_hydrate`` reproduces an image with no ``/app``: the real copy fails with
+    ``Could not find the file /app/. in container``.
+    """
+
+    def __init__(self, *args, raise_on_hydrate=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.created = []
+        self.raise_on_hydrate = raise_on_hydrate
+
+    def create(self, image):
+        self.created.append(image)
+        return "cid"
+
+    def hydrate(self, image, workdir, dest):
+        self.created.append(image)
+        if self.raise_on_hydrate:
+            self.hydrated = getattr(self, "hydrated", []) + [(image, workdir)]
+            raise RuntimeError("Could not find the file /app/. in container")
+        FakeTrialDocker.hydrate(self, image, workdir, dest)
+
+
 def make_task(root, name="t1", toml=True, checker_image=None, needs_network=None):
     d = Path(root) / name
     (d / "workspace").mkdir(parents=True)
@@ -216,7 +240,7 @@ class Trial(CellCase):
         self.assertNotIn("task-img:pinned", args)
         self.assertNotIn("task-img:local", args)
         cell = json.loads((self.tmp / "run" / result.trace).with_name("cell.json").read_text(encoding="utf-8"))
-        self.assertEqual(cell["image_source"], "recorded")
+        self.assertEqual(cell["image_source"], "task.toml")
         self.assertIs(cell["image_record"]["matches_pin"], False)
 
         missing = FakeTrialDocker(absent={"recorded-img:cell"})
@@ -228,6 +252,110 @@ class Trial(CellCase):
         with self.assertRaisesRegex(ce.CellError, "refusing to re-pin"):
             self.executor(mismatch, use_image_tag=True).run_trial(spec, self.tmp / "run-mismatch")
         self.assertEqual(mismatch.calls, [])
+
+    def _recorded_default_spec(self, recorded):
+        return rn.TrialSpec(
+            run_id="r", trial_id="rec-default", task="t1", tasks_dir=str(self.tasks), model=OPUS,
+            trial_index=0, patch_id=None, patch=None, trial_dir=f"trials/{OPUS}/t1/rec-default",
+            recorded_image=recorded)
+
+    def _run_recorded_suite(self, docker, recorded, run_id):
+        """One mini-suite trial through the runner, so the row is the real trials.jsonl row."""
+        env = mock_patch.dict(os.environ, {hs_config.CUTOFF_ENV: ""})
+        env.start()
+        self.addCleanup(env.stop)
+        suites = self.tmp / f"suites-{run_id}"
+        suites.mkdir()
+        task = '[[task]]\nid = "{id}"\nsource = "openbench-tb-hard"\nfrontier_rate = {r}\ndomain = "d"\nwhy = "w"\n'
+        (suites / "mini.toml").write_text('schema = "openbench.hard-suite/v1"\nname = "mini"\npool = "mini-pool"\n'
+                                          + task.format(id="t1", r=0.5))
+        (suites / "mini-pool.toml").write_text('schema = "openbench.hard-suite/v1"\nname = "mini-pool"\n'
+                                               + task.format(id="t2", r=0.1))
+        run_dir = self.tmp / run_id
+        with mock_patch.dict("obench.hardsuite.suite.SOURCES",
+                             {"openbench-tb-hard": dict(rn.load_suite("pilot").tasks[0].bench,
+                                                        tasks_dir=str(self.tasks))}):
+            cfg = rn.RunConfig.from_dict({
+                "run_id": run_id, "suite": "mini", "models": [OPUS], "n_trials": 1, "max_rounds": 1,
+                "recorded_image": recorded})
+            status = rn.Runner(cfg, run_dir, self.executor(docker), suites_dir=suites).run()
+        self.assertEqual(status["state"], "done")
+        return run_dir, rn.read_rows(run_dir / "trials.jsonl")
+
+    def test_recorded_default_image_materializes_without_hydrate(self):
+        recorded_id = "sha256:" + "ab" * 32
+        ref = "h1-env:1027-strace"
+        recorded = {"ref": ref, "id": recorded_id, "matches_pin": False}
+        (self.tasks / "t1" / "task.toml").unlink()
+        docker = CreateTrackingDocker(image_ids={ref: recorded_id})
+        executor = self.executor(docker)
+        task = executor.prepare_task(self._recorded_default_spec(recorded))
+        self.assertEqual(task["image_source"], "default_image")
+        self.assertIs(task["image_recorded"], True)
+        self.assertEqual(executor.image_record(task), {
+            "ref": ref, "id": recorded_id, "pinned": recorded_id, "matches_pin": False})
+
+        run_dir, rows = self._run_recorded_suite(docker, recorded, "rec-default")
+        self.assertEqual(docker.created, [])
+        self.assertEqual(getattr(docker, "hydrated", []), [])
+        (row,) = rows
+        self.assertEqual(row["status"], "completed")
+        self.assertIsNone(row["error"])
+        self.assertEqual(row["image_ref"], ref)
+        self.assertEqual(row["image_id"], recorded_id)
+        self.assertIs(row["image_matches_pin"], False)
+        self.assertEqual(row["image_digest"], recorded_id)
+        self.assertEqual(row["agent_image_digest"], recorded_id)
+        trial_dir = run_dir / row["trial_dir"]
+        self.assertEqual((trial_dir / "workspace" / "seed.txt").read_text(encoding="utf-8"), "seed\n")
+        self.assertFalse((trial_dir / "workspace" / ".openbench-image-hydrated").exists())
+        cell = json.loads((trial_dir / "cell.json").read_text(encoding="utf-8"))
+        self.assertEqual(cell["image_source"], "default_image")
+        self.assertEqual(cell["image_record"], {
+            "ref": ref, "id": recorded_id, "pinned": recorded_id, "matches_pin": False})
+        self.assertIsNone(cell["workspace_seed"]["hydrated_from"])
+
+    def test_recorded_task_toml_still_hydrates_app(self):
+        recorded_id = "sha256:" + "cd" * 32
+        ref = "recorded-img:cell"
+        recorded = {"ref": ref, "id": recorded_id, "matches_pin": True}
+        docker = CreateTrackingDocker(image_ids={ref: recorded_id})
+        spec = rn.TrialSpec(
+            run_id="r", trial_id="rec-toml", task="t1", tasks_dir=str(self.tasks), model=OPUS,
+            trial_index=0, patch_id=None, patch=None, trial_dir=f"trials/{OPUS}/t1/rec-toml",
+            recorded_image=recorded)
+        executor = self.executor(docker)
+        task = executor.prepare_task(spec)
+        self.assertEqual(task["image_source"], "task.toml")
+        self.assertIs(task["image_recorded"], True)
+        result = executor.run_trial(spec, self.tmp / "run-toml")
+        self.assertEqual(docker.created, [ref])
+        self.assertEqual(docker.hydrated, [(ref, "/app")])
+        self.assertEqual(result.image, {
+            "ref": ref, "id": recorded_id, "pinned": recorded_id, "matches_pin": True})
+        workspace = self.tmp / "run-toml" / spec.trial_dir / "workspace"
+        self.assertEqual((workspace / ".openbench-image-hydrated").read_text(encoding="utf-8"), ref + "\n")
+        self.assertEqual((workspace / "seed.txt").read_text(encoding="utf-8"), "seed\n")
+
+    def test_recorded_default_image_without_app_seeds_and_keeps_digests(self):
+        recorded_id = "sha256:" + "ef" * 32
+        ref = "h1-env:1027-strace"
+        recorded = {"ref": ref, "id": recorded_id, "matches_pin": False}
+        (self.tasks / "t1" / "task.toml").unlink()
+        docker = CreateTrackingDocker(image_ids={ref: recorded_id}, raise_on_hydrate=True)
+        run_dir, rows = self._run_recorded_suite(docker, recorded, "rec-no-app")
+        self.assertEqual(docker.created, [])
+        self.assertEqual(getattr(docker, "hydrated", []), [])
+        (row,) = rows
+        self.assertEqual(row["status"], "completed")
+        self.assertIsNone(row["error"])
+        self.assertEqual(row["image_digest"], recorded_id)
+        self.assertEqual(row["agent_image_digest"], recorded_id)
+        workspace = run_dir / row["trial_dir"] / "workspace"
+        self.assertEqual((workspace / "seed.txt").read_text(encoding="utf-8"), "seed\n")
+        self.assertFalse((workspace / ".openbench-image-hydrated").exists())
+        with self.assertRaisesRegex(RuntimeError, "Could not find the file /app/. in container"):
+            docker.hydrate(ref, "/app", self.tmp / "unused-hydrate")
 
     def test_ideation_patch_reaches_the_model_request(self):
         patch = {"schema": PATCH_SCHEMA, "ops": [{"op": "system_append", "text": "Always run the tests."}]}
