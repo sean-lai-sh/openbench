@@ -544,9 +544,10 @@ class CellExecutor:
         (``False`` when ``--use-image-tag`` ran ``docker_image_tag``; ``None`` when the task pins nothing).
 
         A recorded image keeps the flag from the original trials. It is not recomputed, so a recorded
-        ``matches_pin`` of false stays false.
+        ``matches_pin`` of false stays false. ``image_recorded`` is that mark; ``image_source`` stays the
+        task's own source so ``seed_workspace`` still skips hydration for ``default_image``.
         """
-        if task.get("image_source") == "recorded":
+        if task.get("image_recorded"):
             image_id = task.get("image_id") or self.docker.image_id(task["image"])
             return {"ref": task["image"], "id": image_id, "pinned": task.get("image_id"),
                     "matches_pin": task.get("recorded_matches_pin")}
@@ -561,7 +562,8 @@ class CellExecutor:
 
         ``recorded_image`` on the spec is the image the cell's original trials ran. It is reused as
         that ref and id. ``resolve_image`` is not called, so a missing digest is not replaced with
-        ``docker_image_tag`` and the pin is not looked up again.
+        ``docker_image_tag`` and the pin is not looked up again. The task's ``image_source`` is left
+        as ``_task`` resolved it. ``image_recorded`` marks the reused image for ``image_record``.
         """
         recorded = getattr(spec, "recorded_image", None)
         if not recorded:
@@ -579,7 +581,7 @@ class CellExecutor:
         if image_id and local_id != image_id:
             raise CellError(f"{spec.task}: recorded image {ref} is {local_id}, not {image_id}; refusing to re-pin")
         task = self._task(spec)
-        return dict(task, image=ref, image_source="recorded", image_id=image_id, image_pin=None, image_tag=None,
+        return dict(task, image=ref, image_recorded=True, image_id=image_id, image_pin=None, image_tag=None,
                     recorded_matches_pin=recorded.get("matches_pin"))
 
     def seed_workspace(self, task: dict, workspace: Path) -> dict:
