@@ -367,21 +367,19 @@ def verify_frozen_file(frozen: dict | None, supplied: dict | None = None) -> dic
 def check_reported_frozen(cell: str, child: Path, frozen: dict | None) -> None:
     """A reported image id must be ``plan.json``'s frozen id for that ref.
 
-    Rows that recorded no image are not raised here; the digest gate treats a
-    null digest as a mismatch. Without a frozen manifest this is a no-op.
+    A trial that recorded no image id is left for the digest gate. An executor
+    crash writes that kind of row. An id that was reported and is not the
+    frozen id still refuses. Without a frozen manifest this is a no-op.
     """
     if not frozen:
         return
-    images = as_loaded_frozen(frozen)
-    ids = (images or {}).get("ids") or {}
+    ids = (as_loaded_frozen(frozen) or {}).get("ids") or {}
     for row in read_rows(Path(child) / "trials.jsonl"):
         ref, image_id = row.get("image_ref"), row.get("image_id")
-        if not isinstance(ref, str) or not ref or not isinstance(image_id, str) or not image_id:
-            raise RunnerError(f"{cell}: a trial recorded no image id; refusing to re-pin")
-        want = ids.get(ref)
-        if not isinstance(want, str) or not want:
-            raise RunnerError(f"{cell}: image {ref} is not in plan.json frozen images; refusing to re-pin")
-        if image_id != want:
+        if not isinstance(image_id, str) or not image_id:
+            continue
+        want = ids.get(ref) if isinstance(ref, str) else None
+        if not isinstance(want, str) or image_id != want:
             raise RunnerError(f"{cell}: image {ref} is {image_id}, not plan.json frozen id {want}; "
                               "refusing to re-pin")
 

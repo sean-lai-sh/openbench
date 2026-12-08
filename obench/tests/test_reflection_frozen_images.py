@@ -306,6 +306,53 @@ class DecideGate(unittest.TestCase):
         self.assertTrue(any("--select--" in spec.run_id for spec in editor.calls))
         self.assertFalse(any("--confirm" in spec.run_id for spec in editor.calls))
 
+    def test_a_missing_image_is_excluded_and_top_still_confirms_the_earlier_candidate(self):
+        run = _pilot()
+        loaded = rn.load_frozen_images(_manifest(run, {REF: NEW}))
+        image = {"ref": REF, "id": NEW, "matches_pin": True}
+        base.run_baselines(run, [f"{OPUS}/{ELF}"], _image_executor(image, 0), n_trials=1, frozen_images=loaded)
+        trial = next(row for row in rn.read_rows(run / "trials.jsonl") if row.get("passed") is False)
+        cell = f"{OPUS}/{ELF}"
+        (run / "credit_draw.json").write_text(json.dumps({
+            cell: {"status": "IN", "picks": [{"draw_order": 1, "slot": 0, "trial_id": trial["trial_id"]}]},
+        }), encoding="utf-8")
+        good = _proposal()
+        bad_patch = {"schema": pt.PATCH_SCHEMA, "ops": [{"op": "system_append", "text": "missing-image"}]}
+        bad = dict(good, index=1, proposal_id=pt.patch_id(bad_patch), patch=bad_patch,
+                   parent_trial_id=trial["trial_id"])
+        good = dict(good, parent_trial_id=trial["trial_id"])
+        (run / "ideation.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (good, bad)), encoding="utf-8")
+
+        class Imaged(rn.FixtureExecutor):
+            def run_trial(self, spec, run_dir):
+                self.passes = {(spec.task, spec.model): 1}
+                result = super().run_trial(spec, run_dir)
+                result.image = dict(image)
+                return result
+
+        held = idn.evaluate(run, good, Imaged({}), n_trials=1, confirm="top", frozen_images=loaded)
+        self.assertTrue(held["candidate"])
+        self.assertIsNone(held["confirmed"])
+        self.assertIsNone(held["confirmation_run_dirs"])
+
+        class CrashSelect(rn.FixtureExecutor):
+            def run_trial(self, spec, run_dir):
+                if "--select--" in spec.run_id:
+                    raise RuntimeError("executor blew up")
+                self.passes = {(spec.task, spec.model): 0 if "baseline" in spec.run_id else 1}
+                result = super().run_trial(spec, run_dir)
+                result.image = dict(image)
+                return result
+
+        excluded = idn.evaluate(run, bad, CrashSelect({}), n_trials=1, confirm="top", frozen_images=loaded)
+        self.assertEqual(excluded["exclude_reason"], idn.IMAGE_DIGEST_MISMATCH)
+        self.assertEqual(excluded["exclude_stage"], "selection")
+        self.assertIsNone(excluded["candidate"])
+        by_id = {row["proposal_id"]: row for row in rn.read_rows(run / "ideation_results.jsonl")}
+        self.assertTrue(by_id[good["proposal_id"]]["confirmed"])
+        self.assertTrue(by_id[good["proposal_id"]]["confirmation_run_dirs"])
+        self.assertEqual(by_id[bad["proposal_id"]]["exclude_reason"], idn.IMAGE_DIGEST_MISMATCH)
+
 
 class ReportImages(unittest.TestCase):
     def _run(self) -> Path:
