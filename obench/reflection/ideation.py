@@ -47,6 +47,11 @@ Fisher p and does not change ``candidate``, ``confirmed``, or ``success``.
 Each arm reuses the fresh baseline's recorded image, with smoke compaction
 off. Every arm row records ``code_commit``. ``evaluate`` refuses an arm whose
 ``code_commit`` differs from the fresh baseline's ``baseline_commit``.
+``--frozen-images`` is optional and must be the manifest the fresh baseline
+already stored on ``plan.json``. Arms pin to those ids. A different file hash
+refuses. Before ``decide``, ``image_digest`` and ``agent_image_digest`` on the
+baseline and the arm must be the same non-null local id. A mismatch excludes
+the alternative at selection and leaves a confirmation candidate unresolved.
 ``spend_cap_usd`` is the per-cell cap (``--max-usd-per-cell``). ``max_usd``
 is the invocation total. ``runner.ideation_estimate`` prices selection plus
 confirmation.
@@ -57,6 +62,7 @@ evaluated proposal).
 
     python3 -m obench.reflection.ideation --run <run dir> --fixture <passes.json>
     python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode>
+    python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> --frozen-images frozen-images.json
 
 ``--fixture`` is the offline pass table. ``--live`` builds the ``CellExecutor``
 ``python3 -m obench.reflection.runner --cell`` builds, the same constructor
@@ -483,6 +489,85 @@ def _recorded_image(baseline: dict) -> dict:
     return {"ref": ref, "id": image.get("id"), "matches_pin": baseline.get("image_matches_pin")}
 
 
+IMAGE_DIGEST_MISMATCH = "image_digest_mismatch"
+
+
+def _row_tracked(row: dict) -> bool:
+    for key in ("image_id", "image_digest", "agent_image_digest", "image_ref"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            return True
+    return False
+
+
+def _digest_pair(row: dict) -> tuple[str, str] | None:
+    image_digest, agent_digest = row.get("image_digest"), row.get("agent_image_digest")
+    if not isinstance(image_digest, str) or not image_digest:
+        return None
+    if not isinstance(agent_digest, str) or not agent_digest or agent_digest != image_digest:
+        return None
+    return image_digest, agent_digest
+
+
+def digest_refusal(baseline_rows: list[dict], arm_rows: list[dict], expected: str | None) -> str | None:
+    """None when this pair may be decided.
+
+    Fixture rows that never recorded an image, and no expected id, are left
+    alone so an offline pass table still reaches ``decide``. A tracked row
+    with a null digest fails the same way a mismatch does. Every
+    ``image_digest`` and ``agent_image_digest`` must be that same local id,
+    and must equal ``expected`` when the baseline recorded one.
+    """
+    rows = [*baseline_rows, *arm_rows]
+    if expected is None and not any(_row_tracked(row) for row in rows):
+        return None
+    if not rows:
+        return IMAGE_DIGEST_MISMATCH
+    seen = []
+    for row in rows:
+        pair = _digest_pair(row)
+        if pair is None or (expected is not None and pair[0] != expected):
+            return IMAGE_DIGEST_MISMATCH
+        seen.append(pair)
+    if len(set(seen)) != 1:
+        return IMAGE_DIGEST_MISMATCH
+    return None
+
+
+def _trials_at(run_dir: Path, rel) -> list[dict]:
+    if not isinstance(rel, str) or not rel:
+        return []
+    return rn.read_rows(Path(run_dir) / rel / "trials.jsonl")
+
+
+def _plan_frozen(run_dir: Path, baseline: dict) -> dict | None:
+    rel = baseline.get("run_dir")
+    if not isinstance(rel, str) or not rel:
+        return None
+    path = Path(run_dir) / rel / "plan.json"
+    if not path.is_file():
+        return None
+    frozen = json.loads(path.read_text(encoding="utf-8")).get("frozen_images")
+    return frozen if isinstance(frozen, dict) else None
+
+
+def _expected_digest(frozen: dict | None, recorded: dict, baseline_rows: list[dict]) -> str | None:
+    """The local id both sides must share, from ``plan.json`` when it froze one."""
+    ref = recorded.get("ref") if isinstance(recorded, dict) else None
+    if frozen is not None:
+        return rn.frozen_image_id(frozen, ref)
+    if not any(_row_tracked(row) for row in baseline_rows):
+        return None
+    image_id = recorded.get("id") if isinstance(recorded, dict) else None
+    if isinstance(image_id, str) and image_id:
+        return image_id
+    digests = [row.get("image_digest") for row in baseline_rows
+               if isinstance(row.get("image_digest"), str) and row.get("image_digest")]
+    if len(set(digests)) == 1:
+        return digests[0]
+    return None
+
+
 def check_baseline_workers(baseline: dict, workers: int, cell: str) -> None:
     """Refuse a worker count other than the fresh baseline's. A missing field warns.
 
@@ -521,7 +606,8 @@ def _cap_fields(status: dict, trials_completed: int) -> dict | None:
 def _arm(run_dir: Path, base_cfg: dict, proposal: dict, label: str, patched: bool, executor: rn.Executor,
          n_trials: int, spend_cap_usd: float | None, recorded_image: dict,
          arm_scope: str | None = None, workers: int = 1,
-         ledger: rn.SpendLedger | None = None) -> tuple[dict, str, str, dict]:
+         ledger: rn.SpendLedger | None = None,
+         frozen: dict | None = None) -> tuple[dict, str, str, dict]:
     """One N-trial arm of one proposal: ``(summary row or {}, run state, relative dir)``.
 
     Each arm has its own run_id, so its trial ids are new and never reuse
@@ -558,10 +644,14 @@ def _arm(run_dir: Path, base_cfg: dict, proposal: dict, label: str, patched: boo
             "spend_cap_usd": cell_cap, "workers": workers,
             "smoke_compaction": False, "recorded_image": recorded_image})
         with rn.arm_lock() as lock:
-            status = rn.Runner(cfg, child, executor, workers=workers, ledger=ledger).run()
+            status = rn.Runner(cfg, child, executor, workers=workers, ledger=ledger,
+                               frozen_images=rn.as_loaded_frozen(frozen) if frozen else None).run()
             _stamp_arm_parent(child, proposal.get("parent_trial_id"))
             rn.stamp_arm_lock(child, lock, ledger)
-            _check_fresh_image(f"{proposal['model']}/{proposal['task']}", child, recorded_image)
+            cell = f"{proposal['model']}/{proposal['task']}"
+            if frozen is not None:
+                rn.check_reported_frozen(cell, child, frozen)
+            _check_fresh_image(cell, child, recorded_image)
     finally:
         if previous:
             executor.smoke_compaction = previous
@@ -862,21 +952,41 @@ def _mark_unconfirmed(row: dict, cap: dict, spend: float, dirs: list, states: li
     return row
 
 
+def _mark_image_unresolved(row: dict, spend: float, dirs: list, states: list,
+                           alt_commit: str | None, base_commit: str | None) -> dict:
+    """A confirmation whose images cannot be compared. The candidate stays unresolved.
+
+    ``decide`` is not called. Pass counts stay null, so the pair cannot help or hurt.
+    """
+    row.update(excluded=True, exclude_reason=IMAGE_DIGEST_MISMATCH, exclude_stage="confirmation",
+               confirmed=None, success=None, confirm_skipped=None,
+               confirmation_baseline_passes=None, confirmation_baseline_completed=None,
+               confirmation_alt_passes=None, confirmation_alt_completed=None,
+               confirmation_beats_baseline=None, confirmation_complete=None, confirmation_fisher_p=None,
+               confirmation_spend_usd=round(spend, 6), confirmation_run_dirs=dirs,
+               confirmation_run_states=states, confirmation_code_commit=alt_commit,
+               confirmation_baseline_code_commit=base_commit)
+    return row
+
+
 def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, executor: rn.Executor,
                       n_trials: int, spend_cap_usd: float | None, recorded: dict, baseline_commit: str,
                       alphas: list, arm_scope: str | None = None, workers: int = 1,
-                      ledger: rn.SpendLedger | None = None) -> dict:
+                      ledger: rn.SpendLedger | None = None, frozen: dict | None = None,
+                      supplied_frozen: dict | None = None, expected_digest: str | None = None) -> dict:
     """Fresh confirmation arms. Raises before the result row is replaced when a check fails.
 
     Each call runs a new alternative and a new baseline. ``arm_scope`` keeps
     those arms distinct when two confirmed candidates share a proposal id.
     A cap that stops either arm leaves the candidate unconfirmed and does not
     call ``decide``. The confirmation baseline is not started when the
-    alternative arm already stopped for a cap.
+    alternative arm already stopped for a cap. A frozen manifest edited since
+    the baseline was planned refuses before either confirmation arm starts.
     """
+    rn.verify_frozen_file(frozen, supplied_frozen)
     conf_alt, alt_state, alt_dir, alt_status = _arm(
         run_dir, base_cfg, proposal, "confirm", True, executor, n_trials,
-        spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger)
+        spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger, frozen=frozen)
     conf_commit = _require_arm_commit(run_dir / alt_dir, "confirmation", baseline_commit)
     alt_cap = _cap_fields(alt_status, _trials_completed(run_dir / alt_dir))
     if alt_cap:
@@ -886,7 +996,7 @@ def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, 
                                  conf_commit, None)
     conf_base, base_state, base_dir, base_status = _arm(
         run_dir, base_cfg, proposal, "confirm-baseline", False, executor,
-        n_trials, spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger)
+        n_trials, spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger, frozen=frozen)
     base_commit = _require_arm_commit(run_dir / base_dir, "confirmation-baseline", baseline_commit)
     base_cap = _cap_fields(base_status, _trials_completed(run_dir / base_dir))
     if base_cap:
@@ -895,6 +1005,11 @@ def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, 
         spend = conf_alt.get("spend_usd", 0.0) + conf_base.get("spend_usd", 0.0)
         return _mark_unconfirmed(row, base_cap, spend, [alt_dir, base_dir], [alt_state, base_state],
                                  conf_commit, base_commit)
+    image_reason = digest_refusal(_trials_at(run_dir, base_dir), _trials_at(run_dir, alt_dir), expected_digest)
+    if image_reason:
+        spend = conf_alt.get("spend_usd", 0.0) + conf_base.get("spend_usd", 0.0)
+        return _mark_image_unresolved(row, spend, [alt_dir, base_dir], [alt_state, base_state],
+                                      conf_commit, base_commit)
     confirmation, conf_alpha = _stage("confirmation", conf_base, conf_alt, n_trials)
     alphas.append(conf_alpha)
     confirmed = confirmation["confirmation_complete"] and confirmation["confirmation_beats_baseline"]
@@ -909,7 +1024,8 @@ def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, 
 def _confirm_top(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, executor: rn.Executor,
                  n_trials: int, spend_cap_usd: float | None, recorded: dict, baseline_commit: str,
                  confirm_k: int = DEFAULT_CONFIRM_K, workers: int = 1,
-                 ledger: rn.SpendLedger | None = None) -> dict:
+                 ledger: rn.SpendLedger | None = None, frozen: dict | None = None,
+                 supplied_frozen: dict | None = None, expected_digest: str | None = None) -> dict:
     """Confirm the top ``confirm_k`` candidates once every drawn failure is selected.
 
     The cell is ``(model, task)``. The set is every accepted alternative of
@@ -961,7 +1077,8 @@ def _confirm_top(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, execu
         scope = winner.get("parent_trial_id") if pid_counts[winner["proposal_id"]] > 1 else None
         confirmed = _run_confirmation(
             run_dir, base_cfg, winner_proposal, dict(winner), executor, n_trials, spend_cap_usd, recorded,
-            baseline_commit, [winner.get("alpha", ALPHA)], arm_scope=scope, workers=workers, ledger=ledger)
+            baseline_commit, [winner.get("alpha", ALPHA)], arm_scope=scope, workers=workers, ledger=ledger,
+            frozen=frozen, supplied_frozen=supplied_frozen, expected_digest=expected_digest)
         confirmed_by_key[_result_key(winner)] = confirmed
         results = [confirmed_by_key.get(_result_key(item), item) for item in results]
         _save_results(run_dir, results)
@@ -974,7 +1091,8 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
              spend_cap_usd: float | None = None, max_set_aside: int = MAX_SET_ASIDE,
              confirm: str = CONFIRM_ALL, confirm_k: int = DEFAULT_CONFIRM_K,
              max_usd: float | None = None, workers: int = 1,
-             ledger: rn.SpendLedger | None = None) -> dict:
+             ledger: rn.SpendLedger | None = None,
+             frozen_images: dict | None = None) -> dict:
     """Two-stage evaluation of one accepted proposal (João Sedoc via Sean, SEA-110).
 
     1. **Selection:** the alternative runs N trials. It is a *candidate* iff
@@ -1049,6 +1167,8 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
         raise ValueError("uncited proposal is not evaluated")
     baseline_commit = _require_baseline_commit(run_dir, baseline)
     recorded = _recorded_image(baseline)
+    # plan.json, not a re-read of the file, is the pin. A changed hash refuses.
+    frozen = rn.verify_frozen_file(_plan_frozen(run_dir, baseline), frozen_images)
     draw_order = None
     if mode == CONFIRM_TOP:
         orders = _cell_draw_orders(run_dir, proposal["model"], proposal["task"])
@@ -1059,7 +1179,7 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
         draw_order = orders[parent]
     sel_alt, sel_state, sel_dir, sel_status = _arm(
         run_dir, base_cfg, proposal, "select", True, executor, n_trials, spend_cap_usd,
-        recorded, workers=workers, ledger=ledger)
+        recorded, workers=workers, ledger=ledger, frozen=frozen)
     sel_commit = _require_arm_commit(run_dir / sel_dir, "selection", baseline_commit)
     sel_cap = _cap_fields(sel_status, _trials_completed(run_dir / sel_dir))
     if sel_cap is not None:
@@ -1087,6 +1207,32 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
                "confirmed": None, "success": None, "alpha": None, **sel_cap}
         _append_result(run_dir, row)
         return row
+    base_rows = _trials_at(run_dir, baseline.get("run_dir"))
+    expected = _expected_digest(frozen, recorded, base_rows)
+    if digest_refusal(base_rows, _trials_at(run_dir, sel_dir), expected):
+        # Not decided. Null comparison fields, so this alternative cannot help or hurt.
+        row = {"schema": RESULT_SCHEMA, "proposal_id": proposal["proposal_id"],
+               "parent_trial_id": proposal["parent_trial_id"],
+               "task": proposal["task"], "model": proposal["model"], "credit_method": proposal["credit_method"],
+               "citations": proposal.get("citations"), "uncited": bool(proposal.get("uncited")),
+               "alternative_index": proposal.get("index"), "draw_order": draw_order,
+               "confirm": mode, "confirm_k": k, "confirm_skipped": None,
+               "n_trials": n_trials, "baseline_commit": baseline_commit, "code_commit": baseline_commit,
+               "selection_baseline_passes": None, "selection_baseline_completed": None,
+               "selection_alt_passes": None, "selection_alt_completed": None,
+               "selection_beats_baseline": None, "selection_complete": None, "selection_fisher_p": None,
+               "candidate": None, "selection_spend_usd": sel_alt.get("spend_usd", 0.0),
+               "selection_run_dir": sel_dir, "selection_run_state": sel_state, "selection_code_commit": sel_commit,
+               "confirmation_baseline_passes": None, "confirmation_baseline_completed": None,
+               "confirmation_alt_passes": None, "confirmation_alt_completed": None,
+               "confirmation_beats_baseline": None,
+               "confirmation_complete": None, "confirmation_fisher_p": None, "confirmation_spend_usd": 0.0,
+               "confirmation_run_dirs": None, "confirmation_run_states": None,
+               "confirmation_code_commit": None, "confirmation_baseline_code_commit": None,
+               "confirmed": None, "success": None, "alpha": None,
+               "excluded": True, "exclude_reason": IMAGE_DIGEST_MISMATCH, "exclude_stage": "selection"}
+        _append_result(run_dir, row)
+        return row
     selection, sel_alpha = _stage("selection", baseline, sel_alt, n_trials)
     candidate = selection["selection_complete"] and selection["selection_beats_baseline"]
     alphas = [sel_alpha]
@@ -1106,11 +1252,13 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
            "confirmed": None, "success": False}
     if candidate and mode == CONFIRM_ALL:
         row = _run_confirmation(run_dir, base_cfg, proposal, row, executor, n_trials, spend_cap_usd, recorded,
-                                baseline_commit, alphas, workers=workers, ledger=ledger)
+                                baseline_commit, alphas, workers=workers, ledger=ledger, frozen=frozen,
+                                supplied_frozen=frozen_images, expected_digest=expected)
     elif mode == CONFIRM_TOP:
         row["alpha"] = _require_alpha(alphas)
         return _confirm_top(run_dir, base_cfg, proposal, row, executor, n_trials, spend_cap_usd, recorded,
-                            baseline_commit, confirm_k=k, workers=workers, ledger=ledger)
+                            baseline_commit, confirm_k=k, workers=workers, ledger=ledger, frozen=frozen,
+                            supplied_frozen=frozen_images, expected_digest=expected)
     else:
         row["alpha"] = _require_alpha(alphas)
     _append_result(run_dir, row)
@@ -1171,6 +1319,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="--live: agent image for tasks that name none (openbench-tb-hard)")
     parser.add_argument("--use-image-tag", action="store_true",
                         help="--live: when a task.toml digest ref isn't on this host, run its docker_image_tag (recorded)")
+    parser.add_argument("--frozen-images", type=Path, default=None,
+                        help="JSON object mapping image ref to frozen local id (sha256: + 64 hex). "
+                             "Must match the sha256 stored on the fresh baseline plan.json. "
+                             "Arms pin to those ids. Without this flag, plan.json is still the reference "
+                             "when the baseline recorded a manifest.")
     parser.add_argument("--n-trials", type=int, default=rn.N_TRIALS)
     parser.add_argument("--max-set-aside", type=int, default=MAX_SET_ASIDE)
     parser.add_argument("--max-usd", type=rn.positive_usd_arg, default=None,
@@ -1192,6 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
         executor = rn.FixtureExecutor({tuple(k.split("|", 1)): int(v) for k, v in raw.items()})
     else:
         executor = _live_executor(args)
+    frozen = rn.load_frozen_images(args.frozen_images) if args.frozen_images is not None else None
     proposals = [row for row in rn.read_rows(args.run / "ideation.jsonl") if row.get("status") == "accepted"]
     proposals.sort(key=lambda row: (row.get("parent_trial_id") or "", row.get("index") is None,
                                     row.get("index") if isinstance(row.get("index"), int) else 0,
@@ -1207,7 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
             evaluate(args.run, proposal, executor, n_trials=args.n_trials,
                      spend_cap_usd=args.max_usd_per_cell, max_usd=args.max_usd,
                      max_set_aside=args.max_set_aside, confirm=cfg.confirm, confirm_k=cfg.confirm_k,
-                     workers=args.workers, ledger=ledger)
+                     workers=args.workers, ledger=ledger, frozen_images=frozen)
     except (ValueError, rn.RunnerError, BaselineError) as exc:
         raise SystemExit(str(exc)) from None
     rows = rn.read_rows(args.run / "ideation_results.jsonl")
