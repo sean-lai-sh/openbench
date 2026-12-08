@@ -367,8 +367,8 @@ def verify_frozen_file(frozen: dict | None, supplied: dict | None = None) -> dic
 def check_reported_frozen(cell: str, child: Path, frozen: dict | None) -> None:
     """A reported image id must be ``plan.json``'s frozen id for that ref.
 
-    Rows that recorded no image are not raised here; the digest gate treats a
-    null digest as a mismatch. Without a frozen manifest this is a no-op.
+    When ``frozen`` is set, a row that recorded no image is raised. Without a
+    frozen manifest this is a no-op.
     """
     if not frozen:
         return
