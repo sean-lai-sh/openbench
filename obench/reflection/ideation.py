@@ -53,8 +53,9 @@ refuses. Before ``decide``, ``image_digest`` and ``agent_image_digest`` on the
 baseline and the arm must be the same non-null local id. A mismatch excludes
 the alternative at selection and leaves a confirmation candidate unresolved.
 ``spend_cap_usd`` is the per-cell cap (``--max-usd-per-cell``). ``max_usd``
-is the invocation total. ``--max-usd-per-cell-map`` overrides the scalar per
-cell. ``runner.ideation_estimate`` prices selection plus confirmation.
+is the invocation total. ``--max-usd-per-cell-map`` requires an entry for
+every cell being run. ``runner.ideation_estimate`` prices selection plus
+confirmation.
 
 Tables (in the run directory, separate from the trial and credit tables):
 ``ideation.jsonl`` (proposals) and ``ideation_results.jsonl`` (one row per
@@ -1131,8 +1132,9 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
     is unresolved (``stopped_by_cap``, ``alpha`` null) and ``decide`` is not
     called on the partial arm. ``spend_cap_usd`` is ``max_usd_per_cell``: the
     runner's spend check for the ``(model, task)`` cell, shared across this
-    invocation's arms of that cell. ``max_usd_per_cell_map`` overrides that
-    scalar per cell. The cap counts every selection and confirmation arm of
+    invocation's arms of that cell. ``max_usd_per_cell_map`` requires an entry
+    for every cell being run. The scalar does not cover a cell the map omits.
+    The cap counts every selection and confirmation arm of
     the cell already under the run, including an earlier process. It does not
     reset per arm. ``max_usd`` is the invocation total. A
     partial confirmation leaves the candidate unconfirmed (``confirmed`` null),
@@ -1352,11 +1354,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-usd-per-cell", type=rn.positive_usd_arg, default=None,
                         help="per (model, task) cell cap; maps to spend_cap_usd (optional, > 0). "
                              "Other cells continue. Intended use: 1.5x that cell's estimate. "
-                             "Fallback for a cell missing from --max-usd-per-cell-map")
+                             "Ignored for cells when --max-usd-per-cell-map is set")
     parser.add_argument("--max-usd-per-cell-map", type=rn.parse_cell_cap_map, default=None,
                         help='per-cell caps, {"<model>/<task>": usd} as inline JSON or a path to a JSON file. '
-                             "A listed cell uses its own cap. An unlisted cell uses --max-usd-per-cell. "
-                             "A key that matches no cell being run refuses the launch. "
+                             "Every cell being run needs its own entry. "
+                             "A missing cell or a key that matches no cell refuses the launch. "
                              "The cap is cumulative across that cell's selection and confirmation arms")
     parser.add_argument("--workers", type=rn.positive_workers_arg, default=1,
                         help="trials of one arm at once (default 1). Arms run one at a time")

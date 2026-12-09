@@ -48,7 +48,7 @@ class CellCapMap(unittest.TestCase):
         elf, query = _cell(ELF), _cell(QUERY)
         mapped = rn.SpendLedger(max_usd_per_cell=4.0, max_usd_per_cell_map={elf: 2.0})
         self.assertEqual(mapped.cell_cap(elf, 9.0), 2.0)
-        self.assertEqual(mapped.cell_cap(query, 9.0), 4.0)
+        self.assertIsNone(mapped.cell_cap(query, 9.0))
         scalar = rn.SpendLedger(max_usd_per_cell=4.0)
         self.assertEqual(scalar.cell_cap(elf, 9.0), 4.0)
         bare = rn.SpendLedger()
@@ -103,23 +103,22 @@ class CellCapMap(unittest.TestCase):
             self.assertEqual(status["max_usd_per_cell_map"][name], cap)
             self.assertEqual(status["cell_cap_scope"], "cumulative_select_and_confirm")
 
-    def test_unmapped_cell_uses_the_scalar_cap(self):
+    def test_missing_cell_refuses_even_when_the_scalar_is_set(self):
         run = _two_cells()
         elf, query = _cell(ELF), _cell(QUERY)
         stub = Priced(cost=1.0)
-        manifests = base.run_baselines(
-            run, [elf, query], stub, n_trials=6,
-            max_usd_per_cell=4.0, max_usd_per_cell_map={elf: 2.0})
-        self.assertEqual(manifests[elf]["trials_completed"], 2)
-        self.assertEqual(manifests[elf]["stop_reason"], "max_usd_per_cell")
-        self.assertEqual(manifests[query]["trials_completed"], 4)
-        self.assertEqual(manifests[query]["stop_reason"], "max_usd_per_cell")
-        self.assertTrue(manifests[query]["stopped_by_cap"])
-        plan = json.loads((run / manifests[query]["run_dir"] / "plan.json").read_text(encoding="utf-8"))
-        self.assertEqual(plan["max_usd_per_cell"], 4.0)
-        self.assertEqual(plan["max_usd_per_cell_map"], {elf: 2.0, query: 4.0})
-        self.assertEqual(plan["cell_cap_scope"], "cumulative_select_and_confirm")
-        self.assertEqual(len(stub.calls), 6)
+        with self.assertRaises(ValueError) as caught:
+            base.run_baselines(
+                run, [elf, query], stub, n_trials=6,
+                max_usd_per_cell=4.0, max_usd_per_cell_map={elf: 2.0})
+        self.assertIn(query, str(caught.exception))
+        self.assertEqual(stub.calls, [])
+        ledger = rn.SpendLedger(max_usd_per_cell=4.0, max_usd_per_cell_map={elf: 2.0})
+        self.assertEqual(ledger.cell_cap(elf, 9.0), 2.0)
+        self.assertIsNone(ledger.cell_cap(query, 9.0))
+        with self.assertRaises(ValueError) as caught:
+            ledger.bind_cell_caps([elf, query])
+        self.assertIn(query, str(caught.exception))
 
     def test_missing_cell_and_unknown_key_refuse_before_spend(self):
         run = _two_cells()

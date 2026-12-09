@@ -19,8 +19,9 @@ stops before a trial that would push spend past ``spend_cap_usd``, and pauses
 $15K by default), so a person can look before it continues. Credit-assignment
 invocations use the same check (``SpendLedger``): ``max_usd_per_cell`` is that
 per-(model, task) cap, shared by every arm of the cell, and ``max_usd`` is the
-invocation total. ``max_usd_per_cell_map`` overrides the scalar for the cells
-it names. In-flight trials count as their estimate until the row lands.
+invocation total. ``max_usd_per_cell_map`` caps each named cell. When a
+map is passed, every cell being run must have an entry. In-flight trials
+count as their estimate until the row lands.
 
 On resume, ``--retry-infra`` re-runs infrastructure-error trials (a new row with
 ``retry_of`` pointing at the original id; the original row stays) until each
@@ -606,12 +607,13 @@ class SpendLedger:
     def cell_cap(self, cell_key: str, fallback: float | None = None) -> float | None:
         """Cap for one cell.
 
-        A map entry wins. Otherwise ``max_usd_per_cell``. Otherwise
-        ``fallback`` (the run's ``spend_cap_usd``). ``cell_key`` is
-        ``f"{model}/{task}"``.
+        With a map bound, only a map entry applies. ``max_usd_per_cell`` does
+        not cover a cell the map omits. With no map, ``max_usd_per_cell``
+        applies, then ``fallback`` (the run's ``spend_cap_usd``). ``cell_key``
+        is ``f"{model}/{task}"``.
         """
-        if cell_key in self.max_usd_per_cell_map:
-            return self.max_usd_per_cell_map[cell_key]
+        if self.has_cell_map:
+            return self.max_usd_per_cell_map.get(cell_key)
         if self.max_usd_per_cell is not None:
             return self.max_usd_per_cell
         return fallback
@@ -619,10 +621,10 @@ class SpendLedger:
     def bind_cell_caps(self, cell_keys) -> dict[str, float]:
         """Refuse a map that does not match ``cell_keys``, then store each effective cap.
 
-        Called once per invocation, before any trial. A listed cell uses its
-        map value. An unlisted cell uses ``max_usd_per_cell``. A key that
-        matches no cell, or a cell with neither, raises ``ValueError`` and
-        names the cells. No effect when no map was passed.
+        Called once per invocation, before any trial. Every cell being run
+        needs its own map entry. ``max_usd_per_cell`` does not fill a gap.
+        A key that matches no cell raises ``ValueError`` and names it. No
+        effect when no map was passed.
         """
         if not self.has_cell_map:
             return {}
@@ -633,8 +635,7 @@ class SpendLedger:
             if key not in keys:
                 keys.append(key)
         known = set(keys)
-        missing = [key for key in keys
-                   if key not in self.max_usd_per_cell_map and self.max_usd_per_cell is None]
+        missing = [key for key in keys if key not in self.max_usd_per_cell_map]
         unknown = sorted(set(self.max_usd_per_cell_map) - known)
         parts = []
         if missing:
@@ -1126,8 +1127,9 @@ class Runner:
         With no ledger, the cap is this run's ``spend_cap_usd`` and spend is
         this directory's rows (a resumed row counts once). With a ledger, the
         same comparison uses the experiment total (``max_usd``) and the
-        ``(model, task)`` cell (``SpendLedger.cell_cap``: the map entry, else
-        ``max_usd_per_cell``, else ``spend_cap_usd``), including arm rows
+        ``(model, task)`` cell (``SpendLedger.cell_cap``: the map entry when a
+        map is bound, otherwise ``max_usd_per_cell``, else ``spend_cap_usd``),
+        including arm rows
         seeded from earlier processes. Selection and confirmation arms of a
         cell share that total. A trial still running with no row yet counts
         as its estimate. A trial whose row has landed counts at that cost only.

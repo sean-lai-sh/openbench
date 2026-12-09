@@ -30,10 +30,11 @@ The pilot ``summary.jsonl`` row is not a fallback.
 ``--max-usd`` is the invocation total. ``--max-usd-per-cell`` is the runner's
 ``spend_cap_usd`` check for one ``(model, task)`` cell. Both are optional and
 must be > 0 when set. ``--max-usd-per-cell-map`` is ``{"<model>/<task>": usd}``
-inline or a JSON file. A listed cell uses its own cap. An unlisted cell uses
-the scalar. A key that matches no cell being run refuses the launch before
-any trial. Omit the map and the scalar cap is unchanged. A cap stop keeps the
-rows already written, records ``stop_reason``, and exits 0. ``--workers``
+inline or a JSON file. Every cell being run needs its own entry. A missing
+cell, or a key that matches no cell being run, refuses the launch before any
+trial. The scalar does not cover a cell the map omits. Omit the map and the
+scalar cap is unchanged. A cap stop keeps the rows already written, records
+``stop_reason``, and exits 0. ``--workers``
 (default 1) is the runner's concurrency for one cell. Cells run one at a time.
 
 ``--fixture`` is the offline pass table. ``--live`` builds the ``CellExecutor``
@@ -352,9 +353,10 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
 
     ``max_usd`` stops the invocation. ``max_usd_per_cell`` is ``spend_cap_usd``
     for that cell and does not stop the other cells. ``max_usd_per_cell_map``
-    overrides that scalar per ``"<model>/<task>"`` cell. Every cell being run
-    needs a map entry or the scalar, and every map key must be one of those
-    cells; otherwise this raises before any trial. Cells run one at a time;
+    sets that cap per ``"<model>/<task>"`` cell. Every cell being run needs
+    its own map entry, and every map key must be one of those cells, even
+    when ``max_usd_per_cell`` is also set. Otherwise this raises before any
+    trial. Cells run one at a time;
     within a cell, ``workers`` trials run at once. A cap stop keeps every row
     already written.
     """
@@ -512,11 +514,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-usd-per-cell", type=rn.positive_usd_arg, default=None,
                         help="per (model, task) cell cap; the spend_cap_usd check (optional, > 0). "
                              "Other cells continue. Intended use: 1.5x that cell's estimate. "
-                             "Fallback for a cell missing from --max-usd-per-cell-map")
+                             "Ignored for cells when --max-usd-per-cell-map is set")
     parser.add_argument("--max-usd-per-cell-map", type=rn.parse_cell_cap_map, default=None,
                         help='per-cell caps, {"<model>/<task>": usd} as inline JSON or a path to a JSON file. '
-                             "A listed cell uses its own cap. An unlisted cell uses --max-usd-per-cell. "
-                             "A key that matches no cell being run refuses the launch")
+                             "Every cell being run needs its own entry. "
+                             "A missing cell or a key that matches no cell refuses the launch")
     parser.add_argument("--workers", type=rn.positive_workers_arg, default=1,
                         help="trials of one cell at once (default 1). Cells themselves run one at a time")
     mode = parser.add_mutually_exclusive_group(required=True)

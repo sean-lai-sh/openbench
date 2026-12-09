@@ -221,8 +221,10 @@ Both flags are optional. Unset, the run is unchanged. A value that is not
 `--max-usd-per-cell-map` is `{"<model>/<task>": usd}` inline, or a path to a
 JSON file of that object. Keys are the runner's cell id (`model/task`). A
 listed cell stops at its own cap (`stopped_by_cap`, `stop_reason`
-`max_usd_per_cell`). A cell that is not listed uses `--max-usd-per-cell`.
-A key that matches no cell being run refuses the launch before any trial.
+`max_usd_per_cell`). Every cell being run needs its own entry. A missing
+cell refuses the launch before any trial and names that cell, even when
+`--max-usd-per-cell` is also set. The scalar does not cover a cell the map
+omits. A key that matches no cell being run refuses the launch before any trial.
 `plan.json` and `status.json` record each cell's effective cap
 (`max_usd_per_cell_map`) and `cell_cap_scope` `cumulative_select_and_confirm`.
 That scope is one total for the cell across its selection and confirmation
