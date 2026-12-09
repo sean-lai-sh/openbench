@@ -129,8 +129,8 @@ called.
    layout.
 
 ```text
-python3 -m obench.reflection.ideation --run <run dir> --fixture passes.json [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--workers N]
-python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--workers N]
+python3 -m obench.reflection.ideation --run <run dir> --fixture passes.json [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
+python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
 ```
 
 Exactly one of `--fixture` and `--live` is required. `--fixture` is the offline
@@ -201,6 +201,20 @@ invocation. Both are optional and must be > 0 when set. Unset, scoring is
 unchanged. The estimate used before each trial is `estimate_cost_usd` (the
 same number `ideation_estimate` uses). The intended per-cell cap is 1.5× that
 cell's estimate.
+
+`--max-usd-per-cell-map` is `{"<model>/<task>": usd}` inline, or a path to a
+JSON file of that object. A listed cell uses its own cap (`stopped_by_cap`,
+`stop_reason` still `max_usd_per_cell`). Every cell being run needs its own
+entry. A missing cell refuses the launch before any trial and names that
+cell, even when `--max-usd-per-cell` is also set. The scalar does not cover
+a cell the map omits. A key that matches no selected cell refuses the launch
+before any trial. The cap is cumulative: selection, confirmation, and
+confirmation-baseline arms of that cell share one total, including arms
+already on disk, and it does not reset per arm or per process. `plan.json`
+records each cell's effective cap and `cell_cap_scope`
+`cumulative_select_and_confirm`, and keeps `max_usd_per_cell`. A resume whose
+map differs from `plan.json` is refused. Omit the map and the scalar cap is
+unchanged.
 
 At startup the ledger reads every `trials.jsonl` under `credit_baseline/` and
 `ideation/`. A trial id already in one of those files counts once. A later
