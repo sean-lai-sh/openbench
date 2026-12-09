@@ -24,14 +24,17 @@ per cell under ``credit_baseline/``. Trial output lives under
 The pilot ``summary.jsonl`` row is not a fallback.
 
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> [--n-trials 30]
-    python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--workers N]
+    python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> --frozen-images frozen-images.json
 
 ``--max-usd`` is the invocation total. ``--max-usd-per-cell`` is the runner's
 ``spend_cap_usd`` check for one ``(model, task)`` cell. Both are optional and
-must be > 0 when set. A cap stop keeps the rows already written, records
-``stop_reason``, and exits 0. ``--workers`` (default 1) is the runner's
-concurrency for one cell. Cells run one at a time.
+must be > 0 when set. ``--max-usd-per-cell-map`` is ``{"<model>/<task>": usd}``
+inline or a JSON file. A listed cell uses its own cap. An unlisted cell uses
+the scalar. A key that matches no cell being run refuses the launch before
+any trial. Omit the map and the scalar cap is unchanged. A cap stop keeps the
+rows already written, records ``stop_reason``, and exits 0. ``--workers``
+(default 1) is the runner's concurrency for one cell. Cells run one at a time.
 
 ``--fixture`` is the offline pass table. ``--live`` builds the ``CellExecutor``
 ``python3 -m obench.reflection.runner --cell`` builds and passes it to
@@ -302,7 +305,7 @@ def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: r
         _archive_trials(run_dir, slug, staging)
         shutil.rmtree(staging)
     rel = f"{CELL_DIR}/{RUNS_DIR}/{slug}"
-    cell_cap = ledger.max_usd_per_cell if ledger is not None else None
+    cell_cap = ledger.cell_cap(cell) if ledger is not None else None
     cfg = rn.RunConfig.from_dict({
         "run_id": _baseline_run_id(run_dir, base_cfg["run_id"], slug), "suite": base_cfg["suite"], "models": [model],
         "n_trials": n_trials, "tasks": [task], "max_rounds": 1, "fixed_tasks": True,
@@ -338,7 +341,8 @@ def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: r
 def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_trials: int = rn.N_TRIALS,
                   max_set_aside: int = MAX_SET_ASIDE, max_usd: float | None = None,
                   max_usd_per_cell: float | None = None, workers: int = 1,
-                  frozen_images: dict | None = None) -> dict[str, dict]:
+                  frozen_images: dict | None = None,
+                  max_usd_per_cell_map: dict | None = None) -> dict[str, dict]:
     """Run one fresh baseline per admitted cell and write ``credit_baseline.json``.
 
     The executor's smoke-compaction knob is forced off for the call and restored
@@ -347,7 +351,10 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
     in place.
 
     ``max_usd`` stops the invocation. ``max_usd_per_cell`` is ``spend_cap_usd``
-    for that cell and does not stop the other cells. Cells run one at a time;
+    for that cell and does not stop the other cells. ``max_usd_per_cell_map``
+    overrides that scalar per ``"<model>/<task>"`` cell. Every cell being run
+    needs a map entry or the scalar, and every map key must be one of those
+    cells; otherwise this raises before any trial. Cells run one at a time;
     within a cell, ``workers`` trials run at once. A cap stop keeps every row
     already written.
     """
@@ -356,6 +363,8 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
         raise BaselineError(f"n_trials must be a positive int, got {n_trials!r}")
     max_usd = rn.check_optional_usd("max_usd", max_usd)
     max_usd_per_cell = rn.check_optional_usd("max_usd_per_cell", max_usd_per_cell)
+    if max_usd_per_cell_map is not None:
+        max_usd_per_cell_map = rn.normalize_cell_cap_map(max_usd_per_cell_map)
     workers = rn.check_workers(workers)
     max_set_aside = check_max_set_aside(max_set_aside)
     plan_path = run_dir / "plan.json"
@@ -374,8 +383,11 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
             image = pin_frozen(item["cell"], image, frozen_images)
         prepared.append((item, image))
     ledger = None
-    if max_usd is not None or max_usd_per_cell is not None:
-        ledger = rn.SpendLedger(max_usd=max_usd, max_usd_per_cell=max_usd_per_cell)
+    if max_usd is not None or max_usd_per_cell is not None or max_usd_per_cell_map is not None:
+        ledger = rn.SpendLedger(max_usd=max_usd, max_usd_per_cell=max_usd_per_cell,
+                                max_usd_per_cell_map=max_usd_per_cell_map)
+        if ledger.has_cell_map:
+            ledger.bind_cell_caps([item["cell"] for item, _image in prepared])
         ledger.seed_run(run_dir)
     previous = getattr(executor, "smoke_compaction", None)
     if previous:
@@ -499,7 +511,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="stop the invocation before the trial that would pass this total (optional, > 0)")
     parser.add_argument("--max-usd-per-cell", type=rn.positive_usd_arg, default=None,
                         help="per (model, task) cell cap; the spend_cap_usd check (optional, > 0). "
-                             "Other cells continue. Intended use: 1.5x that cell's estimate")
+                             "Other cells continue. Intended use: 1.5x that cell's estimate. "
+                             "Fallback for a cell missing from --max-usd-per-cell-map")
+    parser.add_argument("--max-usd-per-cell-map", type=rn.parse_cell_cap_map, default=None,
+                        help='per-cell caps, {"<model>/<task>": usd} as inline JSON or a path to a JSON file. '
+                             "A listed cell uses its own cap. An unlisted cell uses --max-usd-per-cell. "
+                             "A key that matches no cell being run refuses the launch")
     parser.add_argument("--workers", type=rn.positive_workers_arg, default=1,
                         help="trials of one cell at once (default 1). Cells themselves run one at a time")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -531,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
         # Omit the keyword when the flag is absent so a caller of the old
         # signature still runs. The flag is the only thing that changes the pin.
         extra = {"frozen_images": frozen} if frozen is not None else {}
+        if args.max_usd_per_cell_map is not None:
+            extra["max_usd_per_cell_map"] = args.max_usd_per_cell_map
         manifests = run_baselines(
             args.run, draw.load_cells(args.cells), executor, n_trials=args.n_trials,
             max_set_aside=MAX_SET_ASIDE if args.max_set_aside is None else args.max_set_aside,
@@ -541,13 +560,16 @@ def main(argv: list[str] | None = None) -> int:
     stopped = {name: {"stop_reason": rec.get("stop_reason"), "cell": rec.get("stop_cell") or name,
                       "trials_completed": rec.get("trials_completed")}
                for name, rec in sorted(manifests.items()) if rec.get("stopped_by_cap")}
-    print(json.dumps({
+    summary = {
         "table": str(args.run / TABLE), "cells": len(manifests), "n_trials": args.n_trials,
         "workers": args.workers, "max_usd": args.max_usd, "max_usd_per_cell": args.max_usd_per_cell,
         "stop_reason": "max_usd" if any(item["stop_reason"] == "max_usd" for item in stopped.values()) else None,
         "stopped_cells": stopped,
         "passes": {name: rec["passes"] for name, rec in sorted(manifests.items())},
-    }))
+    }
+    if args.max_usd_per_cell_map is not None:
+        summary["max_usd_per_cell_map"] = args.max_usd_per_cell_map
+    print(json.dumps(summary))
     return 0
 
 

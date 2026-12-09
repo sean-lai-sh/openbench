@@ -19,7 +19,8 @@ stops before a trial that would push spend past ``spend_cap_usd``, and pauses
 $15K by default), so a person can look before it continues. Credit-assignment
 invocations use the same check (``SpendLedger``): ``max_usd_per_cell`` is that
 per-(model, task) cap, shared by every arm of the cell, and ``max_usd`` is the
-invocation total. In-flight trials count as their estimate until the row lands.
+invocation total. ``max_usd_per_cell_map`` overrides the scalar for the cells
+it names. In-flight trials count as their estimate until the row lands.
 
 On resume, ``--retry-infra`` re-runs infrastructure-error trials (a new row with
 ``retry_of`` pointing at the original id; the original row stays) until each
@@ -477,6 +478,9 @@ def _load() -> list | None:
 
 
 CAP_STOP_REASONS = ("max_usd", "max_usd_per_cell")
+# One running total for a cell across selection and confirmation, including
+# arms already on disk. Recorded on plan.json when a per-cell map is bound.
+CELL_CAP_SCOPE = "cumulative_select_and_confirm"
 # One arm at a time on this host. Credit-assignment arms flock this file and
 # refuse, rather than wait, when another arm already holds it.
 ARM_LOCK_PATH = Path.home() / ".obench" / "arm.lock"
@@ -511,6 +515,51 @@ def positive_usd_arg(text: str) -> float:
         raise argparse.ArgumentTypeError(f"must be > 0, got {text}") from None
 
 
+def normalize_cell_cap_map(value) -> dict[str, float]:
+    """``{"<model>/<task>": usd, ...}``. ``None`` is an empty map.
+
+    Keys use the runner's cell id, ``f"{model}/{task}"``. Each value is the
+    same positive-USD check as ``--max-usd-per-cell``.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(
+            "max_usd_per_cell_map must be a JSON object of "
+            f'{{"<model>/<task>": usd}}, got {type(value).__name__}')
+    out: dict[str, float] = {}
+    for key, amount in value.items():
+        model, _, task = key.partition("/") if isinstance(key, str) else ("", "", "")
+        if (not isinstance(key, str) or key.count("/") != 1 or any(ch.isspace() for ch in key)
+                or not model or not task):
+            raise ValueError(f'max_usd_per_cell_map key must be "<model>/<task>", got {key!r}')
+        if amount is None:
+            raise ValueError(f"max_usd_per_cell_map[{key}] must be > 0, got None")
+        out[key] = check_optional_usd(f"max_usd_per_cell_map[{key}]", amount)
+    return out
+
+
+def parse_cell_cap_map(text: str) -> dict[str, float]:
+    """argparse type: inline JSON or a path to a JSON file.
+
+    A path that is an existing file is read. Anything else is parsed as JSON.
+    """
+    import argparse
+    raw = text
+    path = Path(text)
+    try:
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8")
+        doc = json.loads(raw)
+    except (OSError, json.JSONDecodeError):
+        raise argparse.ArgumentTypeError(
+            f"--max-usd-per-cell-map must be JSON or a path to a JSON file, got {text!r}") from None
+    try:
+        return normalize_cell_cap_map(doc)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def positive_workers_arg(text: str) -> int:
     """argparse type for ``--workers``."""
     import argparse
@@ -535,17 +584,69 @@ class SpendLedger:
     trial when spend so far, plus the estimates of trials already in flight
     that have not yet written a row, plus this trial's estimate, would pass
     the cap. ``max_usd_per_cell`` is that cap for one ``(model, task)`` cell.
-    ``max_usd`` is the total. Both cover the whole experiment: baseline,
-    selection, and confirmation, including rows written by an earlier process.
-    A trial id is stored once.
+    ``max_usd_per_cell_map`` overrides it per cell. ``max_usd`` is the total.
+    Both cover the whole experiment: baseline, selection, and confirmation,
+    including rows written by an earlier process. A cell's cap is one total
+    across those arms. It does not reset per arm or per process. A trial id
+    is stored once.
     """
 
-    def __init__(self, max_usd: float | None = None, max_usd_per_cell: float | None = None):
+    def __init__(self, max_usd: float | None = None, max_usd_per_cell: float | None = None,
+                 max_usd_per_cell_map: dict | None = None):
         self.max_usd = check_optional_usd("max_usd", max_usd)
         self.max_usd_per_cell = check_optional_usd("max_usd_per_cell", max_usd_per_cell)
+        self.has_cell_map = max_usd_per_cell_map is not None
+        self.max_usd_per_cell_map = normalize_cell_cap_map(max_usd_per_cell_map)
+        # Effective cap per cell being run, set by ``bind_cell_caps`` before spend.
+        self.recorded_cell_caps: dict[str, float] | None = None
         self._cost: dict[str, tuple] = {}
         self._lock = threading.Lock()
         self.invocation_stop: str | None = None
+
+    def cell_cap(self, cell_key: str, fallback: float | None = None) -> float | None:
+        """Cap for one cell.
+
+        A map entry wins. Otherwise ``max_usd_per_cell``. Otherwise
+        ``fallback`` (the run's ``spend_cap_usd``). ``cell_key`` is
+        ``f"{model}/{task}"``.
+        """
+        if cell_key in self.max_usd_per_cell_map:
+            return self.max_usd_per_cell_map[cell_key]
+        if self.max_usd_per_cell is not None:
+            return self.max_usd_per_cell
+        return fallback
+
+    def bind_cell_caps(self, cell_keys) -> dict[str, float]:
+        """Refuse a map that does not match ``cell_keys``, then store each effective cap.
+
+        Called once per invocation, before any trial. A listed cell uses its
+        map value. An unlisted cell uses ``max_usd_per_cell``. A key that
+        matches no cell, or a cell with neither, raises ``ValueError`` and
+        names the cells. No effect when no map was passed.
+        """
+        if not self.has_cell_map:
+            return {}
+        keys: list[str] = []
+        for key in cell_keys:
+            if not isinstance(key, str) or not key:
+                raise ValueError(f'cell key must be "<model>/<task>", got {key!r}')
+            if key not in keys:
+                keys.append(key)
+        known = set(keys)
+        missing = [key for key in keys
+                   if key not in self.max_usd_per_cell_map and self.max_usd_per_cell is None]
+        unknown = sorted(set(self.max_usd_per_cell_map) - known)
+        parts = []
+        if missing:
+            parts.append("missing per-cell cap for " + ", ".join(missing))
+        if unknown:
+            parts.append("unknown keys (no matching cell): " + ", ".join(unknown))
+        if parts:
+            raise ValueError(
+                "max_usd_per_cell_map does not match the cells being run: " + "; ".join(parts))
+        recorded = {key: self.cell_cap(key) for key in keys}
+        self.recorded_cell_caps = recorded
+        return recorded
 
     def note_rows(self, rows: list[dict]) -> None:
         with self._lock:
@@ -560,8 +661,11 @@ class SpendLedger:
     def seed_run(self, run_dir: Path) -> None:
         """Count arm trials already on disk under ``run_dir``.
 
-        Baseline runs live in ``credit_baseline/`` and selection, confirmation,
-        and confirmation-baseline runs live in ``ideation/``. The pilot
+        Baseline runs live in ``credit_baseline/``. Selection (``select``),
+        confirmation (``confirm``), and confirmation-baseline
+        (``confirm-baseline``) runs live under ``ideation/``, including an
+        arm-scope directory. All of those ``trials.jsonl`` files count, so a
+        later process does not reset a cell's total. The pilot
         ``trials.jsonl`` at the run root is not an arm and is not counted.
         Calling this again, or noting a row the walk already stored, does not
         add that trial id a second time.
@@ -635,6 +739,9 @@ def stamp_arm_lock(child: Path, info: dict, ledger: SpendLedger | None = None) -
     if ledger is not None:
         plan["max_usd"] = ledger.max_usd
         plan["max_usd_per_cell"] = ledger.max_usd_per_cell
+        if ledger.recorded_cell_caps is not None:
+            plan["max_usd_per_cell_map"] = dict(ledger.recorded_cell_caps)
+            plan["cell_cap_scope"] = CELL_CAP_SCOPE
     _write_json(path, plan)
 
 
@@ -830,6 +937,9 @@ class Runner:
         if self.ledger is not None:
             status.setdefault("max_usd", self.ledger.max_usd)
             status.setdefault("max_usd_per_cell", self.ledger.max_usd_per_cell)
+            if self.ledger.recorded_cell_caps is not None:
+                status.setdefault("max_usd_per_cell_map", dict(self.ledger.recorded_cell_caps))
+                status.setdefault("cell_cap_scope", CELL_CAP_SCOPE)
         _write_json(self.run_dir / "status.json", status)
         return status
 
@@ -876,7 +986,37 @@ class Runner:
             frozen = frozen_plan_record(self.frozen_images)
         if isinstance(frozen, dict):
             plan["frozen_images"] = frozen
+        if self.ledger is not None and self.ledger.recorded_cell_caps is not None:
+            plan["max_usd"] = self.ledger.max_usd
+            plan["max_usd_per_cell"] = self.ledger.max_usd_per_cell
+            plan["max_usd_per_cell_map"] = dict(self.ledger.recorded_cell_caps)
+            plan["cell_cap_scope"] = CELL_CAP_SCOPE
         _write_json(self.run_dir / "plan.json", plan)
+
+    def _cell_keys(self) -> list[str]:
+        tasks = list(self.config.tasks or [])
+        return [f"{model}/{task}" for model in self.config.models for task in tasks]
+
+    def _check_cell_cap_resume(self, previous: dict) -> None:
+        """A resume whose per-cell map differs from ``plan.json`` is refused.
+
+        Same rule as a config mismatch: not overridable. No map on either side
+        leaves the scalar cap unchanged.
+        """
+        recorded = previous.get("max_usd_per_cell_map")
+        incoming = None
+        if self.ledger is not None and self.ledger.recorded_cell_caps is not None:
+            incoming = self.ledger.recorded_cell_caps
+        if recorded is None and incoming is None:
+            return
+        if recorded != incoming:
+            raise RunnerError(
+                f"{self.run_dir} was started with max_usd_per_cell_map={recorded!r}, "
+                f"not {incoming!r}: use a new run directory")
+        if incoming is not None and previous.get("cell_cap_scope") != CELL_CAP_SCOPE:
+            raise RunnerError(
+                f"{self.run_dir} was started with cell_cap_scope={previous.get('cell_cap_scope')!r}, "
+                f"not {CELL_CAP_SCOPE!r}: use a new run directory")
 
     def run(self, *, acknowledge_alerts: tuple = (), retry_infra: bool = False,
             allow_plan_mismatch: bool = False) -> dict:
@@ -892,6 +1032,10 @@ class Runner:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         (self.run_dir / "swaps").mkdir(exist_ok=True)
         cutoff = pass_cutoff()
+        # A map that was not bound for the whole invocation is judged against
+        # this run's cells, still before any trial.
+        if self.ledger is not None and self.ledger.has_cell_map and self.ledger.recorded_cell_caps is None:
+            self.ledger.bind_cell_caps(self._cell_keys())
         previous = self._read_plan()
         if previous is not None:  # resuming: never pool a different population into this directory
             old = previous.get("config") or {}
@@ -904,6 +1048,7 @@ class Runner:
                     now = bool(now)
                 if (list(was) if isinstance(was, (list, tuple)) else was) != (list(now) if isinstance(now, (list, tuple)) else now):
                     raise RunnerError(f"{self.run_dir} was started with {key}={was!r}, not {now!r}: use a new run directory")
+            self._check_cell_cap_resume(previous)
             self._check_resume_identity(previous, allow_plan_mismatch)
         # Executors that run containers must prove isolation with a live probe before any trial; a failure raises
         # here, so the run never starts. The probe result is recorded in plan.json (and on every cell.json).
@@ -981,10 +1126,11 @@ class Runner:
         With no ledger, the cap is this run's ``spend_cap_usd`` and spend is
         this directory's rows (a resumed row counts once). With a ledger, the
         same comparison uses the experiment total (``max_usd``) and the
-        ``(model, task)`` cell (``max_usd_per_cell``, falling back to
-        ``spend_cap_usd``), including arm rows seeded from earlier processes.
-        A trial still running with no row yet counts as its estimate. A trial
-        whose row has landed counts at that cost only.
+        ``(model, task)`` cell (``SpendLedger.cell_cap``: the map entry, else
+        ``max_usd_per_cell``, else ``spend_cap_usd``), including arm rows
+        seeded from earlier processes. Selection and confirmation arms of a
+        cell share that total. A trial still running with no row yet counts
+        as its estimate. A trial whose row has landed counts at that cost only.
         """
         estimate = self.executor.estimate_cost_usd(spec.model)
         # A running trial with a row on the ledger (or in this directory) counts
@@ -995,7 +1141,8 @@ class Runner:
             reserved = sum(self.executor.estimate_cost_usd(item.model) for item in running_specs
                            if item.trial_id in unrecorded)
             total_cap = self.ledger.max_usd
-            cell_cap = self.ledger.max_usd_per_cell if self.ledger.max_usd_per_cell is not None else self.config.spend_cap_usd
+            cell_key = f"{spec.model}/{spec.task}"
+            cell_cap = self.ledger.cell_cap(cell_key, self.config.spend_cap_usd)
             spent_total = self.ledger.spent_total()
             spent_cell = self.ledger.spent_cell(spec.model, spec.task)
             if total_cap is not None and spent_total + reserved + estimate > total_cap:

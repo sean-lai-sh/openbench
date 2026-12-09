@@ -198,7 +198,7 @@ is refused. The image is not re-pinned. `evaluate` refuses an arm whose
 
 ```text
 python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> [--n-trials 30]
-python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--workers N]
+python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
 ```
 
 `--max-usd` is the total for the whole experiment: every baseline, selection,
@@ -217,6 +217,19 @@ process does not start the caps over. The per-trial estimate is the one
 Both flags are optional. Unset, the run is unchanged. A value that is not
 > 0 is refused. The intended per-cell setting is 1.5× that cell's estimate
 (`n_trials × estimate_cost_usd`).
+
+`--max-usd-per-cell-map` is `{"<model>/<task>": usd}` inline, or a path to a
+JSON file of that object. Keys are the runner's cell id (`model/task`). A
+listed cell stops at its own cap (`stopped_by_cap`, `stop_reason`
+`max_usd_per_cell`). A cell that is not listed uses `--max-usd-per-cell`.
+A key that matches no cell being run refuses the launch before any trial.
+`plan.json` and `status.json` record each cell's effective cap
+(`max_usd_per_cell_map`) and `cell_cap_scope` `cumulative_select_and_confirm`.
+That scope is one total for the cell across its selection and confirmation
+arms, including arms already on disk from an earlier process. It does not
+reset per arm. The scalar field `max_usd_per_cell` stays. Omit the map and
+the scalar cap is unchanged. A resume whose map differs from `plan.json` is
+refused.
 
 A per-cell stop does not start the next trial of that cell. Other cells
 continue. A total stop does not start another cell. Rows already written stay
@@ -239,7 +252,8 @@ the one cell run at once. Cells run one at a time, in this process and across
 processes. The host lock is `~/.obench/arm.lock` (`fcntl` flock, non-blocking).
 If it is held, the command refuses with a clear error and does not wait.
 `plan.json` records `arm_lock` (`path`, `acquired`, `acquired_at`) and, when a
-cap is set, `max_usd` and `max_usd_per_cell`. `workers` is on `plan.json` and
+cap is set, `max_usd` and `max_usd_per_cell`. A per-cell map also records
+`max_usd_per_cell_map` and `cell_cap_scope`. `workers` is on `plan.json` and
 on every trial row, the same way `runner --workers` records it. Each trial
 row also has `host_load` (`start`, `end`, `cpus`: load average at the start
 and end of the trial). Arm rows already under the run count toward both

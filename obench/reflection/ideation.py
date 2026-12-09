@@ -53,15 +53,15 @@ refuses. Before ``decide``, ``image_digest`` and ``agent_image_digest`` on the
 baseline and the arm must be the same non-null local id. A mismatch excludes
 the alternative at selection and leaves a confirmation candidate unresolved.
 ``spend_cap_usd`` is the per-cell cap (``--max-usd-per-cell``). ``max_usd``
-is the invocation total. ``runner.ideation_estimate`` prices selection plus
-confirmation.
+is the invocation total. ``--max-usd-per-cell-map`` overrides the scalar per
+cell. ``runner.ideation_estimate`` prices selection plus confirmation.
 
 Tables (in the run directory, separate from the trial and credit tables):
 ``ideation.jsonl`` (proposals) and ``ideation_results.jsonl`` (one row per
 evaluated proposal).
 
     python3 -m obench.reflection.ideation --run <run dir> --fixture <passes.json>
-    python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode>
+    python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> [--max-usd-per-cell-map JSON|path]
     python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> --frozen-images frozen-images.json
 
 ``--fixture`` is the offline pass table. ``--live`` builds the ``CellExecutor``
@@ -636,7 +636,11 @@ def _arm(run_dir: Path, base_cfg: dict, proposal: dict, label: str, patched: boo
     if previous:
         executor.smoke_compaction = False
     try:
-        cell_cap = ledger.max_usd_per_cell if ledger is not None and ledger.max_usd_per_cell is not None else spend_cap_usd
+        cell_key = f"{proposal['model']}/{proposal['task']}"
+        if ledger is not None:
+            cell_cap = ledger.cell_cap(cell_key, spend_cap_usd)
+        else:
+            cell_cap = spend_cap_usd
         cfg = rn.RunConfig.from_dict({
             "run_id": f"{base_cfg['run_id']}--{label}--{run_identity}", "suite": base_cfg["suite"], "models": [proposal["model"]],
             "n_trials": n_trials, "tasks": [proposal["task"]], "max_rounds": 1, "fixed_tasks": True,
@@ -1092,7 +1096,8 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
              confirm: str = CONFIRM_ALL, confirm_k: int = DEFAULT_CONFIRM_K,
              max_usd: float | None = None, workers: int = 1,
              ledger: rn.SpendLedger | None = None,
-             frozen_images: dict | None = None) -> dict:
+             frozen_images: dict | None = None,
+             max_usd_per_cell_map: dict | None = None) -> dict:
     """Two-stage evaluation of one accepted proposal (João Sedoc via Sean, SEA-110).
 
     1. **Selection:** the alternative runs N trials. It is a *candidate* iff
@@ -1126,7 +1131,10 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
     is unresolved (``stopped_by_cap``, ``alpha`` null) and ``decide`` is not
     called on the partial arm. ``spend_cap_usd`` is ``max_usd_per_cell``: the
     runner's spend check for the ``(model, task)`` cell, shared across this
-    invocation's arms of that cell. ``max_usd`` is the invocation total. A
+    invocation's arms of that cell. ``max_usd_per_cell_map`` overrides that
+    scalar per cell. The cap counts every selection and confirmation arm of
+    the cell already under the run, including an earlier process. It does not
+    reset per arm. ``max_usd`` is the invocation total. A
     partial confirmation leaves the candidate unconfirmed (``confirmed`` null),
     not failed. Every arm reuses the fresh baseline's recorded image, with smoke
     compaction off, and records ``code_commit``. An arm whose ``code_commit``
@@ -1152,8 +1160,13 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
         raise ValueError(f"{cell_name}: fresh baseline was stopped_by_cap at "
                          f"{baseline.get('trials_completed')} trials; refusing to score")
     check_baseline_workers(baseline, workers, cell_name)
-    if ledger is None and (spend_cap_usd is not None or max_usd is not None):
-        ledger = rn.SpendLedger(max_usd=max_usd, max_usd_per_cell=spend_cap_usd)
+    if ledger is None and (spend_cap_usd is not None or max_usd is not None or max_usd_per_cell_map is not None):
+        ledger = rn.SpendLedger(max_usd=max_usd, max_usd_per_cell=spend_cap_usd,
+                                max_usd_per_cell_map=max_usd_per_cell_map)
+    if ledger is not None and ledger.has_cell_map and ledger.recorded_cell_caps is None:
+        # One proposal is one cell. The CLI binds every cell in the invocation
+        # first, so a shared ledger is not narrowed here.
+        ledger.bind_cell_caps([cell_name])
     if ledger is not None:
         ledger.seed_run(run_dir)
     max_set_aside = check_max_set_aside(max_set_aside)
@@ -1338,7 +1351,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="stop the invocation before the trial that would pass this total (optional, > 0)")
     parser.add_argument("--max-usd-per-cell", type=rn.positive_usd_arg, default=None,
                         help="per (model, task) cell cap; maps to spend_cap_usd (optional, > 0). "
-                             "Other cells continue. Intended use: 1.5x that cell's estimate")
+                             "Other cells continue. Intended use: 1.5x that cell's estimate. "
+                             "Fallback for a cell missing from --max-usd-per-cell-map")
+    parser.add_argument("--max-usd-per-cell-map", type=rn.parse_cell_cap_map, default=None,
+                        help='per-cell caps, {"<model>/<task>": usd} as inline JSON or a path to a JSON file. '
+                             "A listed cell uses its own cap. An unlisted cell uses --max-usd-per-cell. "
+                             "A key that matches no cell being run refuses the launch. "
+                             "The cap is cumulative across that cell's selection and confirmation arms")
     parser.add_argument("--workers", type=rn.positive_workers_arg, default=1,
                         help="trials of one arm at once (default 1). Arms run one at a time")
     args = parser.parse_args(argv)
@@ -1359,8 +1378,16 @@ def main(argv: list[str] | None = None) -> int:
                                     row.get("index") if isinstance(row.get("index"), int) else 0,
                                     row.get("proposal_id") or ""))
     ledger = None
-    if args.max_usd is not None or args.max_usd_per_cell is not None:
-        ledger = rn.SpendLedger(max_usd=args.max_usd, max_usd_per_cell=args.max_usd_per_cell)
+    if args.max_usd is not None or args.max_usd_per_cell is not None or args.max_usd_per_cell_map is not None:
+        ledger = rn.SpendLedger(max_usd=args.max_usd, max_usd_per_cell=args.max_usd_per_cell,
+                                max_usd_per_cell_map=args.max_usd_per_cell_map)
+        if ledger.has_cell_map:
+            cell_keys = []
+            for proposal in proposals:
+                key = f"{proposal.get('model')}/{proposal.get('task')}"
+                if key not in cell_keys:
+                    cell_keys.append(key)
+            ledger.bind_cell_caps(cell_keys)
         ledger.seed_run(args.run)
     try:
         for proposal in proposals:
@@ -1383,7 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_reason = "max_usd_per_cell"
     else:
         stop_reason = None
-    print(json.dumps({
+    summary = {
         "confirm": cfg.confirm, "confirm_k": cfg.confirm_k, "evaluated": len(rows),
         "workers": args.workers, "max_usd": args.max_usd, "max_usd_per_cell": args.max_usd_per_cell,
         "stop_reason": stop_reason, "stopped_cells": cell_stops,
@@ -1391,7 +1418,11 @@ def main(argv: list[str] | None = None) -> int:
         "confirmed": sum(1 for row in rows if row.get("confirmed")),
         "confirm_skipped": sum(1 for row in rows if row.get("confirm_skipped")),
         "stopped_by_cap": len(cell_stops),
-    }))
+    }
+    if args.max_usd_per_cell_map is not None:
+        summary["max_usd_per_cell_map"] = (
+            ledger.recorded_cell_caps if ledger is not None else args.max_usd_per_cell_map)
+    print(json.dumps(summary))
     return 0
 
 
