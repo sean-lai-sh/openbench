@@ -26,11 +26,22 @@ count as their estimate until the row lands.
 On resume, ``--retry-infra`` re-runs infrastructure-error trials (a new row with
 ``retry_of`` pointing at the original id; the original row stays) until each
 slot has a settled outcome or has been re-run 3 times. Settled means passed,
-failed, refused, or blocked. Re-runs use the same cross-model schedule as
+failed, refused, or blocked. A ``timeout`` (no model call finished in the last
+5 minutes before the cap) is infrastructure and is retried. A cap hit while
+the agent is still working stays ``completed`` with ``timed_out`` and is a
+fail; it is not retried. Re-runs use the same cross-model schedule as
 ordinary trials. ``plan.json`` records the git commit and host; a resume on
 another commit or machine is refused. With ``--frozen-images``, ``plan.json``
 also records that manifest's path, sha256, and every image ref, local id, and
 digest (the local id). A later resume whose file hash differs is refused.
+
+Credit-assignment baselines and ideation arms share one fill rule
+(``cell_fill``): infra slots are retried as above, and a set-aside slot
+(``provider_blocked`` / ``model_refused``) is never replaced. While the cell's
+set-aside count stays at most ``max_set_aside``, a new trial index past ``n``
+is added so the cell can reach ``n`` completed. ``decide`` still requires
+``completed == n`` on both sides. An exhausted infra slot is not replaced, and
+a cell whose set-aside count exceeds the cap is not topped up.
 
 Layout (all paths in rows are relative to the run directory, so tables can be
 committed after scrubbing)::
@@ -784,6 +795,85 @@ def infra_retry_reason(exhausted: list[dict]) -> str | None:
     return "infra retry cap: " + "; ".join(parts)
 
 
+def fill_accounts(trials: list[dict], n: int) -> dict:
+    """Slot counts for the credit-assignment fill rule.
+
+    One slot is one ``trial_index``, not one row. A retried infrastructure
+    error stays on the slot; only the settled attempt counts as completed or
+    set-aside. ``passes`` are not counted here: they come only from rows whose
+    status is ``completed``. ``infra_retries`` is how many re-run rows were
+    appended. ``top_up_slots`` is how many slots sit at index ``n`` or above.
+    ``open_slots`` can still become completed (a missing original index, or an
+    unsettled slot with a retry left).
+    """
+    by = _slot_rows(trials)
+    completed = set_aside = top_up = infra_retries = open_slots = 0
+    exhausted = False
+    for index, rows in by.items():
+        if index >= n:
+            top_up += 1
+        infra_retries += max(0, len(rows) - 1)
+        status = next((row.get("status") for row in rows if row.get("status") in SETTLED_STATUSES), None)
+        if status == "completed":
+            completed += 1
+        elif status in SET_ASIDE:
+            set_aside += 1
+        else:
+            report = slot_reports(rows)[0]
+            if report["exhausted"]:
+                exhausted = True
+            else:
+                open_slots += 1
+    for index in range(n):
+        if index not in by:
+            open_slots += 1
+    return {
+        "completed": completed,
+        "set_aside": set_aside,
+        "infra_retries": infra_retries,
+        "top_up_slots": top_up,
+        "exhausted": exhausted,
+        "open_slots": open_slots,
+    }
+
+
+def cell_fill(trials: list[dict], n: int, max_set_aside: int) -> dict:
+    """How a cell reaches ``n`` completed trials.
+
+    Shared by fresh baselines (``credit_baseline --retry-infra``) and by
+    selection and confirmation arms. Infrastructure slots, including
+    ``timeout``, are retried by ``pending_specs`` (at most
+    ``MAX_INFRA_RETRIES``). A ``provider_blocked`` or ``model_refused`` row is
+    never rerun or replaced. While ``set_aside <= max_set_aside``,
+    ``top_up_needed`` is the number of new indices at or above ``n`` still
+    required so completed can reach ``n``. Open slots that can still complete
+    are not double-filled. An exhausted infra slot is not replaced: the cell
+    stays incomplete. If set-aside already exceeds ``max_set_aside``, no
+    top-up is added. ``filled`` is ``completed == n``. ``decide`` is not
+    relaxed to completed plus set-aside.
+    """
+    if isinstance(max_set_aside, bool) or not isinstance(max_set_aside, int) or max_set_aside < 0:
+        raise RunnerError(f"max_set_aside must be an int >= 0, got {max_set_aside!r}")
+    accounts = fill_accounts(trials, n)
+    needed = 0
+    reason = None
+    if accounts["completed"] < n:
+        if accounts["exhausted"]:
+            exhausted = [slot for slot in slot_reports(trials) if slot["exhausted"]]
+            reason = infra_retry_reason(exhausted) or "infra retry cap"
+        elif accounts["set_aside"] > max_set_aside:
+            reason = (f"set-aside {accounts['set_aside']} > max_set_aside {max_set_aside}; "
+                      "no top-up; cell incomplete")
+        else:
+            needed = max(0, n - accounts["completed"] - accounts["open_slots"])
+            if needed == 0 and accounts["open_slots"] == 0:
+                reason = f"completed {accounts['completed']} of {n}"
+    accounts["top_up_needed"] = needed
+    accounts["incomplete_reason"] = reason
+    accounts["filled"] = accounts["completed"] == n
+    return accounts
+
+
 class Runner:
     def __init__(self, config: RunConfig, run_dir: Path, executor: Executor, suites_dir: Path | None = None,
                  workers: int | None = None, ledger: SpendLedger | None = None,
@@ -847,11 +937,40 @@ class Runner:
                         trial_dir=f"trials/{model}/{task}/{tid}", recorded_image=self.config.recorded_image))
         return specs
 
-    def pending_specs(self, tasks_by_model: dict[str, list[str]], retry_infra: bool) -> list[TrialSpec]:
+    def _spec_at(self, task: str, model: str, index: int, attempt: int, retry_of: str | None) -> TrialSpec:
+        tasks_dir, _ = resolve(self.known[task])
+        tid = trial_id(self.config.run_id, task, model, self.config.patch_id, index, attempt)
+        return TrialSpec(
+            run_id=self.config.run_id, trial_id=tid, task=task, tasks_dir=tasks_dir, model=model,
+            trial_index=index, patch_id=self.config.patch_id, patch=self.config.patch,
+            trial_dir=f"trials/{model}/{task}/{tid}",
+            retry_of=retry_of, attempt=attempt, recorded_image=self.config.recorded_image)
+
+    def _infra_retry_spec(self, task: str, model: str, index: int, have: list[dict], seen: set) -> TrialSpec | None:
+        """One re-run of an unsettled infrastructure slot, or None when it is settled or exhausted."""
+        state = slot_reports(have)[0]
+        if state["settled"] or state["exhausted"]:
+            return None
+        attempt = state["retries"] + 1
+        if attempt > MAX_INFRA_RETRIES:
+            return None
+        tid = trial_id(self.config.run_id, task, model, self.config.patch_id, index, attempt)
+        if tid in seen:
+            return None
+        return self._spec_at(task, model, index, attempt, have[0]["trial_id"])
+
+    def pending_specs(self, tasks_by_model: dict[str, list[str]], retry_infra: bool,
+                      fill_set_aside: bool = False, max_set_aside: int = 3) -> list[TrialSpec]:
         """Attempt-0 trials that have no row yet, then (when ``retry_infra``) one new re-run for each slot
         whose latest row is an infrastructure error and that still has a retry left. Order is ``plan``'s
         order, so retries of different models at the same index stay interleaved with each other and with
-        trials that have not run."""
+        trials that have not run.
+
+        With ``fill_set_aside`` (credit baselines and ideation arms), the same
+        retry applies to top-up slots, and ``cell_fill`` appends new indices at
+        or above ``n`` so the cell can reach ``n`` completed. Set-aside slots
+        are not in that list: they are never rerun.
+        """
         rows = read_rows(self.trials_path)
         seen = {r["trial_id"] for r in rows}
         slots: dict[tuple, list[dict]] = {}
@@ -866,20 +985,30 @@ class Runner:
                 continue
             if not retry_infra:
                 continue
-            state = slot_reports(have)[0]
-            if state["settled"] or state["exhausted"]:
-                continue
-            attempt = state["retries"] + 1
-            if attempt > MAX_INFRA_RETRIES:
-                continue
-            tid = trial_id(spec.run_id, spec.task, spec.model, spec.patch_id, spec.trial_index, attempt)
-            if tid in seen:
-                continue
-            specs.append(TrialSpec(
-                run_id=spec.run_id, trial_id=tid, task=spec.task, tasks_dir=spec.tasks_dir, model=spec.model,
-                trial_index=spec.trial_index, patch_id=spec.patch_id, patch=spec.patch,
-                trial_dir=f"trials/{spec.model}/{spec.task}/{tid}",
-                retry_of=have[0]["trial_id"], attempt=attempt, recorded_image=spec.recorded_image))
+            retry = self._infra_retry_spec(spec.task, spec.model, spec.trial_index, have, seen)
+            if retry is not None:
+                specs.append(retry)
+        if retry_infra:
+            for (task, model, _patch_id, index), have in sorted(slots.items(), key=lambda kv: (kv[0][3], kv[0][1], kv[0][0])):
+                if index < self.config.n_trials:
+                    continue
+                retry = self._infra_retry_spec(task, model, index, have, seen)
+                if retry is not None:
+                    specs.append(retry)
+        if fill_set_aside:
+            needed = cell_fill(rows, self.config.n_trials, max_set_aside)["top_up_needed"]
+            used = {key[3] for key in slots}
+            nxt = self.config.n_trials
+            template = None
+            for model, tasks in tasks_by_model.items():
+                if tasks:
+                    template = (tasks[0], model)
+                    break
+            while needed and template is not None:
+                if nxt not in used:
+                    specs.append(self._spec_at(template[0], template[1], nxt, 0, None))
+                    needed -= 1
+                nxt += 1
         return specs
 
     def infra_retry_report(self, allow_mismatch: bool = False) -> dict:
@@ -987,11 +1116,14 @@ class Runner:
             frozen = frozen_plan_record(self.frozen_images)
         if isinstance(frozen, dict):
             plan["frozen_images"] = frozen
-        if self.ledger is not None and self.ledger.recorded_cell_caps is not None:
+        if self.ledger is not None:
+            # The total is recorded even when no per-cell map is bound, so a
+            # resume that only sets ``--max-usd`` leaves it on the plan.
             plan["max_usd"] = self.ledger.max_usd
             plan["max_usd_per_cell"] = self.ledger.max_usd_per_cell
-            plan["max_usd_per_cell_map"] = dict(self.ledger.recorded_cell_caps)
-            plan["cell_cap_scope"] = CELL_CAP_SCOPE
+            if self.ledger.recorded_cell_caps is not None:
+                plan["max_usd_per_cell_map"] = dict(self.ledger.recorded_cell_caps)
+                plan["cell_cap_scope"] = CELL_CAP_SCOPE
         _write_json(self.run_dir / "plan.json", plan)
 
     def _cell_keys(self) -> list[str]:
@@ -1020,7 +1152,8 @@ class Runner:
                 f"not {CELL_CAP_SCOPE!r}: use a new run directory")
 
     def run(self, *, acknowledge_alerts: tuple = (), retry_infra: bool = False,
-            allow_plan_mismatch: bool = False) -> dict:
+            allow_plan_mismatch: bool = False, fill_set_aside: bool = False,
+            max_set_aside: int = 3) -> dict:
         """Run (or resume) the plan. Returns the final status. ``state`` is
         ``done``, ``capped`` (the next trial would pass the spend cap), or
         ``alert`` (spend crossed an alert threshold not in
@@ -1029,7 +1162,16 @@ class Runner:
         With ``retry_infra``, each infrastructure-error slot is re-run (a new row, ``retry_of`` set to the
         original trial id) until it settles or it has been re-run ``MAX_INFRA_RETRIES`` times. The original
         row is left in place. Spend alerts and the cap apply to re-runs the same way they apply to any trial.
+
+        ``fill_set_aside`` is the credit-assignment fill rule (``cell_fill``):
+        infra retries, plus new indices past ``n`` while set-aside stays at
+        most ``max_set_aside``. It turns infra retry on. Baselines and arms
+        both pass it; the pilot runner does not, so the swap rule is unchanged.
         """
+        if fill_set_aside:
+            retry_infra = True
+            if isinstance(max_set_aside, bool) or not isinstance(max_set_aside, int) or max_set_aside < 0:
+                raise RunnerError(f"max_set_aside must be an int >= 0, got {max_set_aside!r}")
         self.run_dir.mkdir(parents=True, exist_ok=True)
         (self.run_dir / "swaps").mkdir(exist_ok=True)
         cutoff = pass_cutoff()
@@ -1062,7 +1204,8 @@ class Runner:
         done: set = set()
         for round_no in range(1, self.config.max_rounds + 1):
             tasks_by_model = {m: self._round_tasks(states[m]) for m in self.config.models}
-            stop = self._execute(tasks_by_model, done, acknowledge_alerts, retry_infra)
+            stop = self._execute(tasks_by_model, done, acknowledge_alerts, retry_infra,
+                                  fill_set_aside, max_set_aside)
             if stop is not None:
                 self.write_summary(cutoff)  # keep the partial table; the rows already on disk stay
                 return self._status(stop.pop("state"), round=round_no, **stop)
@@ -1076,17 +1219,29 @@ class Runner:
                 break
         return self._status("done")
 
-    def _execute(self, tasks_by_model: dict, done: set, acknowledge_alerts: tuple, retry_infra: bool) -> dict | None:
+    def _execute(self, tasks_by_model: dict, done: set, acknowledge_alerts: tuple, retry_infra: bool,
+                 fill_set_aside: bool = False, max_set_aside: int = 3) -> dict | None:
         """Run everything still pending. With ``retry_infra``, keep going until each infra slot has settled
         or used its 3 re-runs. Each wave is one attempt, in plan order, and the spend checks run inside it.
-        The wave bound is the cap plus the original attempt, so a slot cannot be re-run without limit."""
-        waves = 1 if not retry_infra else MAX_INFRA_RETRIES + 1
+        The wave bound is the cap plus the original attempt, so a slot cannot be re-run without limit.
+
+        With ``fill_set_aside``, a top-up slot can itself be retried, and a
+        set-aside top-up can require another slot while the count stays within
+        ``max_set_aside``. The bound is that many slots times the retry cap.
+        An empty pending list stops the loop.
+        """
+        if fill_set_aside:
+            waves = (MAX_INFRA_RETRIES + 1) * (max_set_aside + 2)
+        elif retry_infra:
+            waves = MAX_INFRA_RETRIES + 1
+        else:
+            waves = 1
         for _ in range(waves):
-            specs = self.pending_specs(tasks_by_model, retry_infra)
+            specs = self.pending_specs(tasks_by_model, retry_infra, fill_set_aside, max_set_aside)
             if not specs:
                 return None
             stop = self._run_round(specs, done, acknowledge_alerts)
-            if stop is not None or not retry_infra:
+            if stop is not None or not (retry_infra or fill_set_aside):
                 return stop
         return None
 
@@ -1239,8 +1394,9 @@ class Runner:
             blocked = [t for t in trials if t["status"] == "provider_blocked"]
             refused = [t for t in trials if t["status"] == "model_refused"]
             completed = [t for t in trials if t["status"] == "completed"]
-            passes = sum(1 for t in completed if t["passed"])
+            passes = sum(1 for t in completed if t["passed"])  # completed rows only; set-aside is not a pass
             n = self.config.n_trials
+            accounts = fill_accounts(trials, n)
             # Set-aside trials (blocked, refused) are neither pass nor fail: the verdict is over the completed trials
             # only, once every trial is in; a cell with nothing but set-aside trials is "excluded". The sensitivity
             # verdict counts every set-aside trial as a fail.
@@ -1287,6 +1443,8 @@ class Runner:
                 "infra_retry_exhausted": [{"trial_index": s["trial_index"], "trial_id": s["trial_id"],
                                            "retries": s["retries"], "last_status": s["last_status"]}
                                           for s in exhausted],
+                "infra_retries": accounts["infra_retries"],
+                "top_up_slots": accounts["top_up_slots"],
                 "spend_usd": round(sum(c for c in costs if c is not None), 6),
                 "spend_complete": all(c is not None for c in costs) and not any(t.get("cost_unpriced_calls") for t in trials),
                 "trace_warnings": sum(1 for t in trials if t.get("trace_warning")),

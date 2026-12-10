@@ -608,7 +608,8 @@ def _arm(run_dir: Path, base_cfg: dict, proposal: dict, label: str, patched: boo
          n_trials: int, spend_cap_usd: float | None, recorded_image: dict,
          arm_scope: str | None = None, workers: int = 1,
          ledger: rn.SpendLedger | None = None,
-         frozen: dict | None = None) -> tuple[dict, str, str, dict]:
+         frozen: dict | None = None,
+         max_set_aside: int = MAX_SET_ASIDE) -> tuple[dict, str, str, dict]:
     """One N-trial arm of one proposal: ``(summary row or {}, run state, relative dir)``.
 
     Each arm has its own run_id, so its trial ids are new and never reuse
@@ -622,6 +623,13 @@ def _arm(run_dir: Path, base_cfg: dict, proposal: dict, label: str, patched: boo
     Returns ``(summary row or {}, run state, relative dir, status)``.
     ``spend_cap_usd`` is the per-cell cap (``max_usd_per_cell``) on the ledger
     when one is passed, and the runner's own ``spend_cap_usd`` otherwise.
+
+    Every arm fills with ``runner.cell_fill`` (``Runner.run(fill_set_aside=True)``),
+    the same helper ``credit_baseline --retry-infra`` uses: infrastructure
+    slots are retried, and a set-aside slot is topped up with a new index
+    while the cell's set-aside count stays at most ``max_set_aside``. A
+    resume keeps ``plan.json`` and spends against the same ledger, including
+    ``max_usd``.
     """
     if not isinstance(recorded_image, dict) or not recorded_image.get("ref"):
         raise ValueError("arm has no recorded image; refusing to re-pin")
@@ -650,7 +658,8 @@ def _arm(run_dir: Path, base_cfg: dict, proposal: dict, label: str, patched: boo
             "smoke_compaction": False, "recorded_image": recorded_image})
         with rn.arm_lock() as lock:
             status = rn.Runner(cfg, child, executor, workers=workers, ledger=ledger,
-                               frozen_images=rn.as_loaded_frozen(frozen) if frozen else None).run()
+                               frozen_images=rn.as_loaded_frozen(frozen) if frozen else None).run(
+                fill_set_aside=True, max_set_aside=max_set_aside)
             _stamp_arm_parent(child, proposal.get("parent_trial_id"))
             rn.stamp_arm_lock(child, lock, ledger)
             cell = f"{proposal['model']}/{proposal['task']}"
@@ -978,7 +987,8 @@ def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, 
                       n_trials: int, spend_cap_usd: float | None, recorded: dict, baseline_commit: str,
                       alphas: list, arm_scope: str | None = None, workers: int = 1,
                       ledger: rn.SpendLedger | None = None, frozen: dict | None = None,
-                      supplied_frozen: dict | None = None, expected_digest: str | None = None) -> dict:
+                      supplied_frozen: dict | None = None, expected_digest: str | None = None,
+                      max_set_aside: int = MAX_SET_ASIDE) -> dict:
     """Fresh confirmation arms. Raises before the result row is replaced when a check fails.
 
     Each call runs a new alternative and a new baseline. ``arm_scope`` keeps
@@ -991,7 +1001,8 @@ def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, 
     rn.verify_frozen_file(frozen, supplied_frozen)
     conf_alt, alt_state, alt_dir, alt_status = _arm(
         run_dir, base_cfg, proposal, "confirm", True, executor, n_trials,
-        spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger, frozen=frozen)
+        spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger, frozen=frozen,
+        max_set_aside=max_set_aside)
     conf_commit = _require_arm_commit(run_dir / alt_dir, "confirmation", baseline_commit)
     alt_cap = _cap_fields(alt_status, _trials_completed(run_dir / alt_dir))
     if alt_cap:
@@ -1001,7 +1012,8 @@ def _run_confirmation(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, 
                                  conf_commit, None)
     conf_base, base_state, base_dir, base_status = _arm(
         run_dir, base_cfg, proposal, "confirm-baseline", False, executor,
-        n_trials, spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger, frozen=frozen)
+        n_trials, spend_cap_usd, recorded, arm_scope=arm_scope, workers=workers, ledger=ledger, frozen=frozen,
+        max_set_aside=max_set_aside)
     base_commit = _require_arm_commit(run_dir / base_dir, "confirmation-baseline", baseline_commit)
     base_cap = _cap_fields(base_status, _trials_completed(run_dir / base_dir))
     if base_cap:
@@ -1030,7 +1042,8 @@ def _confirm_top(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, execu
                  n_trials: int, spend_cap_usd: float | None, recorded: dict, baseline_commit: str,
                  confirm_k: int = DEFAULT_CONFIRM_K, workers: int = 1,
                  ledger: rn.SpendLedger | None = None, frozen: dict | None = None,
-                 supplied_frozen: dict | None = None, expected_digest: str | None = None) -> dict:
+                 supplied_frozen: dict | None = None, expected_digest: str | None = None,
+                 max_set_aside: int = MAX_SET_ASIDE) -> dict:
     """Confirm the top ``confirm_k`` candidates once every drawn failure is selected.
 
     The cell is ``(model, task)``. The set is every accepted alternative of
@@ -1083,7 +1096,8 @@ def _confirm_top(run_dir: Path, base_cfg: dict, proposal: dict, row: dict, execu
         confirmed = _run_confirmation(
             run_dir, base_cfg, winner_proposal, dict(winner), executor, n_trials, spend_cap_usd, recorded,
             baseline_commit, [winner.get("alpha", ALPHA)], arm_scope=scope, workers=workers, ledger=ledger,
-            frozen=frozen, supplied_frozen=supplied_frozen, expected_digest=expected_digest)
+            frozen=frozen, supplied_frozen=supplied_frozen, expected_digest=expected_digest,
+            max_set_aside=max_set_aside)
         confirmed_by_key[_result_key(winner)] = confirmed
         results = [confirmed_by_key.get(_result_key(item), item) for item in results]
         _save_results(run_dir, results)
@@ -1194,7 +1208,7 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
         draw_order = orders[parent]
     sel_alt, sel_state, sel_dir, sel_status = _arm(
         run_dir, base_cfg, proposal, "select", True, executor, n_trials, spend_cap_usd,
-        recorded, workers=workers, ledger=ledger, frozen=frozen)
+        recorded, workers=workers, ledger=ledger, frozen=frozen, max_set_aside=max_set_aside)
     sel_commit = _require_arm_commit(run_dir / sel_dir, "selection", baseline_commit)
     sel_cap = _cap_fields(sel_status, _trials_completed(run_dir / sel_dir))
     if sel_cap is not None:
@@ -1253,7 +1267,8 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
         if mode == CONFIRM_TOP:
             return _confirm_top(run_dir, base_cfg, proposal, row, executor, n_trials, spend_cap_usd, recorded,
                                 baseline_commit, confirm_k=k, workers=workers, ledger=ledger, frozen=frozen,
-                                supplied_frozen=frozen_images, expected_digest=expected)
+                                supplied_frozen=frozen_images, expected_digest=expected,
+                                max_set_aside=max_set_aside)
         _append_result(run_dir, row)
         return row
     selection, sel_alpha = _stage("selection", baseline, sel_alt, n_trials)
@@ -1276,12 +1291,14 @@ def evaluate(run_dir: Path, proposal: dict, executor: rn.Executor, n_trials: int
     if candidate and mode == CONFIRM_ALL:
         row = _run_confirmation(run_dir, base_cfg, proposal, row, executor, n_trials, spend_cap_usd, recorded,
                                 baseline_commit, alphas, workers=workers, ledger=ledger, frozen=frozen,
-                                supplied_frozen=frozen_images, expected_digest=expected)
+                                supplied_frozen=frozen_images, expected_digest=expected,
+                                max_set_aside=max_set_aside)
     elif mode == CONFIRM_TOP:
         row["alpha"] = _require_alpha(alphas)
         return _confirm_top(run_dir, base_cfg, proposal, row, executor, n_trials, spend_cap_usd, recorded,
                             baseline_commit, confirm_k=k, workers=workers, ledger=ledger, frozen=frozen,
-                            supplied_frozen=frozen_images, expected_digest=expected)
+                            supplied_frozen=frozen_images, expected_digest=expected,
+                            max_set_aside=max_set_aside)
     else:
         row["alpha"] = _require_alpha(alphas)
     _append_result(run_dir, row)

@@ -199,6 +199,7 @@ is refused. The image is not re-pinned. `evaluate` refuses an arm whose
 ```text
 python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> [--n-trials 30]
 python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
+python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> --retry-infra [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--frozen-images frozen-images.json] [--max-set-aside 3]
 ```
 
 `--max-usd` is the total for the whole experiment: every baseline, selection,
@@ -231,7 +232,38 @@ That scope is one total for the cell across its selection and confirmation
 arms, including arms already on disk from an earlier process. It does not
 reset per arm. The scalar field `max_usd_per_cell` stays. Omit the map and
 the scalar cap is unchanged. A resume whose map differs from `plan.json` is
-refused.
+refused. `plan.json` and `status.json` also record `max_usd` whenever a
+ledger is in use, including a resume that sets only the total.
+
+`--retry-infra` resumes each published cell in place. It reuses that cell's
+`plan.json` frozen-image record (a supplied `--frozen-images` file must have
+the same sha256), the same per-cell map or scalar, and one spend ledger
+seeded from every `trials.jsonl` already under `credit_baseline/` and
+`ideation/`. The fill rule is `runner.cell_fill`, the same helper selection
+and confirmation arms use:
+
+- An infrastructure trial, including status `timeout` (no model call finished
+  in the last 5 minutes), is re-run. A new row is appended with `attempt` and
+  `retry_of`. The original row stays. At most 3 re-runs per slot. A cap hit
+  while the agent is still working stays `completed` with `timed_out` and is
+  a fail; it is not retried.
+- `provider_blocked` and `model_refused` rows are never rerun or replaced.
+  They stay on record, out of the denominator, and in the sensitivity check.
+  While the cell's set-aside count is at most `--max-set-aside` (default 3,
+  `credit_locator.MAX_SET_ASIDE`), a new trial index past N is added so the
+  cell can reach N `completed`. That top-up slot counts toward the cell cap
+  and toward `--max-usd`. An infrastructure failure of a top-up slot uses the
+  same 3 re-runs.
+- If set-aside exceeds `--max-set-aside`, or a slot is still infrastructure
+  after 3 re-runs, the cell stays incomplete and is reported
+  (`incomplete`, `incomplete_reason`). It is not filled by hand.
+- `decide` still requires `completed == N` on both sides. It does not treat
+  set-aside as completed.
+
+`credit_baseline.json` rows record `completed`, `passes` (completed rows
+only), `set_aside`, `provider_blocked`, `infra_retries`, and `top_up_slots`.
+A scored row's completed count is N. Raw row count is higher when retries or
+top-up slots were added. The manifest is rebuilt from the resumed run.
 
 A per-cell stop does not start the next trial of that cell. Other cells
 continue. A total stop does not start another cell. Rows already written stay

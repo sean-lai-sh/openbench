@@ -128,6 +128,21 @@ called.
    stays one directory across that cell's failures, which is the `confirm_k` 1
    layout.
 
+   Selection, confirmation, and confirmation-baseline arms fill with the same
+   rule as `credit_baseline --retry-infra`: `runner.cell_fill`, called from
+   `Runner.run(fill_set_aside=True)` inside `_arm`. Infrastructure slots,
+   including `timeout`, are retried up to 3 times (new row, `retry_of` set,
+   original kept). `provider_blocked` and `model_refused` rows are not
+   replaced. While the arm's set-aside count stays at most `--max-set-aside`
+   (default 3), a new trial index past N is added until `completed == N`.
+   Those slots count toward the cell cap and toward `--max-usd`. A slot that
+   exhausts its 3 re-runs, or a set-aside count above the cap, leaves the arm
+   short of N completed, and `decide` refuses (`completed == N` on both
+   sides; set-aside is not added into that count). A resume that sets
+   `--max-usd` enforces that total on the seeded ledger and records it on
+   `plan.json` and `status.json`. A resume whose per-cell map differs from
+   `plan.json` is still refused.
+
 ```text
 python3 -m obench.reflection.ideation --run <run dir> --fixture passes.json [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
 python3 -m obench.reflection.ideation --run <run dir> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--config ideation.json] [--confirm top|all] [--confirm-k K] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]

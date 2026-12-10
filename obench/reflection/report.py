@@ -750,6 +750,7 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
             expected = m * q
             null_rate = 1.0 - (1.0 - q) ** m
             q_used = q
+        baseline_row = baselines.get(cell) if isinstance(baselines.get(cell), dict) else {}
         cells.append({
             "cell": cell,
             "any_confirmed": any_confirmed,
@@ -764,6 +765,8 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
             "absolute_passes": [item["_confirmation_passes"] for item in rows],
             "q": q_used,
             "m": m,
+            "infra_retries": _passes(baseline_row.get("infra_retries")) if "infra_retries" in baseline_row else None,
+            "top_up_slots": _passes(baseline_row.get("top_up_slots")) if "top_up_slots" in baseline_row else None,
         })
 
     confirmed = sum(1 for item in table1 if item["confirmed"] == "yes")
@@ -910,12 +913,14 @@ def render(doc: dict) -> str:
     lines.extend(["", "## Table 2. Cells", ""])
     cell_headers = [
         "cell", "any candidate confirmed", "number confirmed", "unique patches", "duplicate patches",
-        "expected null count", "null rate",
+        "expected null count", "null rate", "infra retries", "top-up slots",
     ]
     cell_body = [[
         cell["cell"], cell["any_confirmed"], cell["number_confirmed"], cell["unique_patches"],
         cell["duplicate_patches"],
         _fmt_float(cell["expected_null_count"]), _fmt_float(cell["null_rate"]),
+        NA if cell.get("infra_retries") is None else str(cell["infra_retries"]),
+        NA if cell.get("top_up_slots") is None else str(cell["top_up_slots"]),
     ] for cell in doc["cells"]]
     lines.append(_table(cell_headers, cell_body) if cell_body else NA)
     lines.extend(["", "### Baseline near 0/30 or near 30/30", ""])
@@ -966,6 +971,9 @@ def render(doc: dict) -> str:
     lines.append(f"Infrastructure trials (same walk): {spend['infra']}.")
     lines.append("")
     lines.append(f"Fresh-baseline set_aside sum (credit_baseline.json): {set_aside_recorded}.")
+    lines.append("")
+    lines.append("Infra retries and set-aside top-up slots are per fresh baseline "
+                 "(credit_baseline.json), in Table 2. Passes count completed rows only.")
     lines.append("")
     lines.append(f"Cap stops (stopped_by_cap on baseline rows and ideation results): {doc['cap_stops']}.")
     lines.append("")
