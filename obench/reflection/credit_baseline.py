@@ -26,6 +26,7 @@ The pilot ``summary.jsonl`` row is not a fallback.
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> [--n-trials 30]
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> [--n-trials 30] [--max-usd D] [--max-usd-per-cell D] [--max-usd-per-cell-map JSON|path] [--workers N]
     python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --live --opencode <bin/<sha>/opencode> --frozen-images frozen-images.json
+    python3 -m obench.reflection.credit_baseline --run <run dir> --cells <cell list> --fixture <passes.json> --retry-infra [--max-usd D] [--frozen-images frozen-images.json]
 
 ``--max-usd`` is the invocation total. ``--max-usd-per-cell`` is the runner's
 ``spend_cap_usd`` check for one ``(model, task)`` cell. Both are optional and
@@ -36,6 +37,21 @@ trial. The scalar does not cover a cell the map omits. Omit the map and the
 scalar cap is unchanged. A cap stop keeps the rows already written, records
 ``stop_reason``, and exits 0. ``--workers``
 (default 1) is the runner's concurrency for one cell. Cells run one at a time.
+
+``--retry-infra`` resumes each cell's published run instead of starting a new
+one. It reuses that ``plan.json`` frozen-image record (a supplied
+``--frozen-images`` file must hash to the same sha256), the same per-cell map
+or scalar cap, and one ``SpendLedger`` seeded from the ``trials.jsonl`` files
+already on disk. Infrastructure slots, including ``timeout``, are re-run
+through ``runner.cell_fill`` (up to 3 new rows, ``retry_of`` set, original row
+kept). A set-aside row (``provider_blocked`` / ``model_refused``) is not
+replaced. While the cell's set-aside count stays at most ``--max-set-aside``
+(default 3), a new trial index past N is added until ``completed == N``.
+Those slots count toward the cell cap and toward ``--max-usd``. A slot that
+is still infrastructure after 3 re-runs, or a cell whose set-aside count
+exceeds the cap, stays incomplete and is reported. ``decide`` still requires
+``completed == N`` on both sides. The manifest is rebuilt from that run.
+A resume whose per-cell map differs from ``plan.json`` is refused.
 
 ``--fixture`` is the offline pass table. ``--live`` builds the ``CellExecutor``
 ``python3 -m obench.reflection.runner --cell`` builds and passes it to
@@ -157,18 +173,44 @@ def _check_plan_knob(cell: str, plan: dict) -> str:
     return commit
 
 
-def _baseline_row(cell: str, model: str, task: str, image: dict, summary: dict, plan: dict,
-                  n_trials: int, rel: str, state: str, workers: int = 1) -> dict:
-    commit = _check_plan_knob(cell, plan)
-    profile = plan.get("smoke_compaction") or {}
+def _fill_counts(summary: dict) -> dict:
+    """Retry rows and top-up slots. Passes stay on the completed count only."""
+    retries = summary.get("infra_retries")
+    top_up = summary.get("top_up_slots")
+    return {
+        "infra_retries": int(retries) if isinstance(retries, int) and not isinstance(retries, bool) else 0,
+        "top_up_slots": int(top_up) if isinstance(top_up, int) and not isinstance(top_up, bool) else 0,
+    }
+
+
+def _require_accounted(cell: str, summary: dict, n_trials: int, fill: bool) -> None:
+    """A scored baseline has N completed trials.
+
+    Without the fill rule the raw row count is still N (no retries, no
+    top-up). With it, infra retries and set-aside top-up slots add rows, so
+    the check is the completed-slot count, not ``len(rows)``.
+    """
+    if fill:
+        if summary.get("completed") != n_trials:
+            raise BaselineError(
+                f"{cell}: baseline completed {summary.get('completed')} trials, not {n_trials}")
+        return
     if summary.get("trials") != n_trials:
         raise BaselineError(f"{cell}: baseline ran {summary.get('trials')} trials, not {n_trials}")
+
+
+def _baseline_row(cell: str, model: str, task: str, image: dict, summary: dict, plan: dict,
+                  n_trials: int, rel: str, state: str, workers: int = 1, fill: bool = False) -> dict:
+    commit = _check_plan_knob(cell, plan)
+    profile = plan.get("smoke_compaction") or {}
+    _require_accounted(cell, summary, n_trials, fill)
     matches = image["matches_pin"]
     return {
         "schema": SCHEMA, "cell": cell, "model": model, "task": task, "patch_id": None,
         "n_trials": n_trials, "passes": summary["passes"], "completed": summary["completed"],
         "set_aside": summary["set_aside"], "provider_blocked": summary["provider_blocked"],
         "model_refused": summary["model_refused"], "cost_usd": summary["spend_usd"],
+        **_fill_counts(summary),
         "baseline_commit": commit, "code_commit": commit,
         "image": {"ref": image["ref"], "id": image["id"]},
         "image_source": "recorded", "image_matches_pin": matches,
@@ -277,6 +319,7 @@ def _stopped_baseline_row(cell: str, model: str, task: str, image: dict, summary
         "n_trials": n_trials, "passes": summary.get("passes"), "completed": summary.get("completed"),
         "set_aside": summary.get("set_aside"), "provider_blocked": summary.get("provider_blocked"),
         "model_refused": summary.get("model_refused"), "cost_usd": summary.get("spend_usd"),
+        **_fill_counts(summary),
         "baseline_commit": commit, "code_commit": commit,
         "image": {"ref": image["ref"], "id": image["id"]},
         "image_source": "recorded", "image_matches_pin": matches,
@@ -289,18 +332,116 @@ def _stopped_baseline_row(cell: str, model: str, task: str, image: dict, summary
     }
 
 
+def _incomplete_baseline_row(cell: str, model: str, task: str, image: dict, summary: dict, plan: dict,
+                             n_trials: int, rel: str, state: str, workers: int, reason: str | None) -> dict:
+    """A fill that did not reach N completed trials. Reported, not scored.
+
+    The set-aside rows stay. Nothing is filled in by hand. ``decide`` refuses
+    this row because ``completed != n``.
+    """
+    commit = _check_plan_knob(cell, plan)
+    profile = plan.get("smoke_compaction") or {}
+    matches = image["matches_pin"]
+    return {
+        "schema": SCHEMA, "cell": cell, "model": model, "task": task, "patch_id": None,
+        "n_trials": n_trials, "passes": summary.get("passes"), "completed": summary.get("completed"),
+        "set_aside": summary.get("set_aside"), "provider_blocked": summary.get("provider_blocked"),
+        "model_refused": summary.get("model_refused"), "cost_usd": summary.get("spend_usd"),
+        **_fill_counts(summary),
+        "baseline_commit": commit, "code_commit": commit,
+        "image": {"ref": image["ref"], "id": image["id"]},
+        "image_source": "recorded", "image_matches_pin": matches,
+        "image_matches_pin_false": matches is False, "smoke_compaction": False,
+        "smoke_compaction_profile": profile, "run_dir": rel, "run_state": state,
+        "workers": _plan_workers(plan, workers), "incomplete": True,
+        "incomplete_reason": reason,
+    }
+
+
+def _manifest_row(cell: str, model: str, task: str, image: dict, child: Path, n_trials: int, rel: str,
+                  status: dict, workers: int, fill: bool, max_set_aside: int) -> dict:
+    """The credit_baseline.json row for one finished or capped child run."""
+    plan = json.loads((child / "plan.json").read_text(encoding="utf-8"))
+    matches = [row for row in rn.read_rows(child / "summary.jsonl")
+               if row["task"] == task and row["model"] == model and row["patch_id"] is None]
+    if rn.is_cap_status(status):
+        summary = dict(matches[0]) if matches else {}
+        if "trials" not in summary:
+            summary["trials"] = len(rn.read_rows(child / "trials.jsonl"))
+        return _stopped_baseline_row(cell, model, task, image, summary, plan, n_trials, rel, status, workers)
+    if status["state"] != "done":
+        raise BaselineError(f"{cell}: baseline run state is {status['state']}, not done")
+    if len(matches) != 1:
+        raise BaselineError(f"{cell}: expected one baseline summary row, got {len(matches)}")
+    summary = matches[0]
+    if fill and summary.get("completed") != n_trials:
+        state = rn.cell_fill(rn.read_rows(child / "trials.jsonl"), n_trials, max_set_aside)
+        return _incomplete_baseline_row(
+            cell, model, task, image, summary, plan, n_trials, rel, status["state"], workers,
+            state.get("incomplete_reason"))
+    return _baseline_row(cell, model, task, image, summary, plan, n_trials, rel, status["state"], workers, fill=fill)
+
+
+def _resume_cell(run_dir: Path, item: dict, image: dict, executor: rn.Executor, n_trials: int,
+                 workers: int, ledger: rn.SpendLedger | None, frozen_images: dict | None,
+                 published: Path, max_set_aside: int) -> dict:
+    """Continue ``published`` in place. The plan's frozen images and run id stay.
+
+    A supplied manifest whose sha256 differs from ``plan.json`` is refused
+    before any retry. The ledger is the caller's, already seeded from the
+    trials on disk, so a retry or top-up counts toward the same caps.
+    """
+    cell, model, task = item["cell"], item["model"], item["task"]
+    plan = json.loads((published / "plan.json").read_text(encoding="utf-8"))
+    cfg = rn.RunConfig.from_dict(plan["config"])
+    if cfg.n_trials != n_trials:
+        raise BaselineError(f"{cell}: resume n_trials {n_trials} != plan.json {cfg.n_trials}")
+    # plan.json is the pin. A later command must not swap in the pilot id.
+    planned = cfg.recorded_image if isinstance(cfg.recorded_image, dict) else None
+    if isinstance(planned, dict) and planned.get("ref"):
+        image = planned
+    recorded = plan.get("frozen_images")
+    if isinstance(recorded, dict):
+        rn.verify_frozen_file(recorded, frozen_images)
+        frozen_for_run = rn.as_loaded_frozen(recorded)
+    else:
+        frozen_for_run = frozen_images
+    slug = draw._manifest_name(cell).removesuffix(".json")
+    rel = f"{CELL_DIR}/{RUNS_DIR}/{slug}"
+    with rn.arm_lock() as lock:
+        status = rn.Runner(cfg, published, executor, workers=workers, ledger=ledger,
+                           frozen_images=frozen_for_run).run(
+            retry_infra=True, fill_set_aside=True, max_set_aside=max_set_aside)
+        rn.stamp_arm_lock(published, lock, ledger)
+    if frozen_for_run is not None:
+        rn.check_reported_frozen(cell, published, frozen_for_run)
+    _check_fresh_image(cell, published, image)
+    return _manifest_row(cell, model, task, image, published, n_trials, rel, status, workers, True, max_set_aside)
+
+
 def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: rn.Executor,
              n_trials: int, workers: int = 1, ledger: rn.SpendLedger | None = None,
-             frozen_images: dict | None = None) -> tuple[dict, Path]:
+             frozen_images: dict | None = None, retry_infra: bool = False,
+             max_set_aside: int = MAX_SET_ASIDE) -> tuple[dict, Path | None]:
     """Run into ``<slug>.incoming``. The caller publishes it.
 
     A cap stop is not an error: the rows already written stay, and the manifest
     row is ``stopped_by_cap``. Any other failure deletes the staging directory.
+
+    With ``retry_infra``, a published cell directory is resumed in place (the
+    return path is ``None``). The fill rule is ``runner.cell_fill``: the same
+    helper ideation arms use. A fresh cell with the flag still fills, into a
+    new staging directory.
     """
     cell, model, task = item["cell"], item["model"], item["task"]
     if item["patch_id"] is not None:
         raise BaselineError(f"{cell}: fresh baseline runs the unpatched cell; a patched cell is not baselined here")
     slug = draw._manifest_name(cell).removesuffix(".json")
+    published = run_dir / CELL_DIR / RUNS_DIR / slug
+    if retry_infra and (published / "plan.json").is_file():
+        row = _resume_cell(run_dir, item, image, executor, n_trials, workers, ledger, frozen_images,
+                           published, max_set_aside)
+        return row, None
     staging = run_dir / CELL_DIR / RUNS_DIR / (slug + ".incoming")
     if staging.exists():
         _archive_trials(run_dir, slug, staging)
@@ -315,24 +456,14 @@ def _run_one(run_dir: Path, base_cfg: dict, item: dict, image: dict, executor: r
     try:
         with rn.arm_lock() as lock:
             status = rn.Runner(cfg, staging, executor, workers=workers, ledger=ledger,
-                               frozen_images=frozen_images).run()
+                               frozen_images=frozen_images).run(
+                retry_infra=retry_infra, fill_set_aside=retry_infra, max_set_aside=max_set_aside)
             rn.stamp_arm_lock(staging, lock, ledger)
         if frozen_images is not None:
             rn.check_reported_frozen(cell, staging, frozen_images)
         _check_fresh_image(cell, staging, image)
-        plan = json.loads((staging / "plan.json").read_text(encoding="utf-8"))
-        matches = [row for row in rn.read_rows(staging / "summary.jsonl")
-                   if row["task"] == task and row["model"] == model and row["patch_id"] is None]
-        if rn.is_cap_status(status):
-            summary = dict(matches[0]) if matches else {}
-            if "trials" not in summary:
-                summary["trials"] = len(rn.read_rows(staging / "trials.jsonl"))
-            return _stopped_baseline_row(cell, model, task, image, summary, plan, n_trials, rel, status, workers), staging
-        if status["state"] != "done":
-            raise BaselineError(f"{cell}: baseline run state is {status['state']}, not done")
-        if len(matches) != 1:
-            raise BaselineError(f"{cell}: expected one baseline summary row, got {len(matches)}")
-        return _baseline_row(cell, model, task, image, matches[0], plan, n_trials, rel, status["state"], workers), staging
+        return _manifest_row(cell, model, task, image, staging, n_trials, rel, status, workers,
+                             retry_infra, max_set_aside), staging
     except Exception:
         _archive_trials(run_dir, slug, staging)
         shutil.rmtree(staging, ignore_errors=True)
@@ -343,7 +474,8 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
                   max_set_aside: int = MAX_SET_ASIDE, max_usd: float | None = None,
                   max_usd_per_cell: float | None = None, workers: int = 1,
                   frozen_images: dict | None = None,
-                  max_usd_per_cell_map: dict | None = None) -> dict[str, dict]:
+                  max_usd_per_cell_map: dict | None = None,
+                  retry_infra: bool = False) -> dict[str, dict]:
     """Run one fresh baseline per admitted cell and write ``credit_baseline.json``.
 
     The executor's smoke-compaction knob is forced off for the call and restored
@@ -359,6 +491,11 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
     trial. Cells run one at a time;
     within a cell, ``workers`` trials run at once. A cap stop keeps every row
     already written.
+
+    ``retry_infra`` resumes a published cell in place and fills it with
+    ``runner.cell_fill`` (infra retry plus set-aside top-up). ``max_usd`` on
+    that resume is the ledger total, including trials already on disk. A
+    per-cell map that differs from the cell's ``plan.json`` is refused.
     """
     run_dir = Path(run_dir)
     if isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1:
@@ -403,13 +540,14 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
                 skipped_for_cap.append(item["cell"])
                 continue
             row, staging = _run_one(run_dir, base_cfg, item, image, executor, n_trials, workers, ledger,
-                                    frozen_images)
+                                    frozen_images, retry_infra=retry_infra, max_set_aside=max_set_aside)
             staged.append((item["cell"], row, staging))
             if ledger is not None and ledger.invocation_stop == "max_usd":
                 capped = True
     except Exception:
         for _, _, staging in staged:
-            shutil.rmtree(staging, ignore_errors=True)
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
         raise
     finally:
         if previous:
@@ -425,6 +563,9 @@ def run_baselines(run_dir: Path, cells: list[str], executor: rn.Executor, n_tria
             previous_manifest = loaded
     published_rows = []
     for name, row, staging in staged:
+        if staging is None:
+            published_rows.append((name, row))
+            continue
         published = staging.with_name(staging.name.removesuffix(".incoming"))
         prior = previous_manifest.get(name)
         # A cap stop did not finish N trials, so it does not replace a baseline
@@ -521,6 +662,11 @@ def main(argv: list[str] | None = None) -> int:
                              "A missing cell or a key that matches no cell refuses the launch")
     parser.add_argument("--workers", type=rn.positive_workers_arg, default=1,
                         help="trials of one cell at once (default 1). Cells themselves run one at a time")
+    parser.add_argument("--retry-infra", action="store_true",
+                        help="resume each published cell: retry infrastructure trials (including timeout) "
+                             "up to 3 times, and add set-aside top-up slots until completed == N while "
+                             "set-aside stays <= --max-set-aside. Reuses plan.json frozen images, the same "
+                             "caps, and the spend ledger seeded from trials.jsonl. Rebuilds credit_baseline.json")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fixture", type=Path,
                       help='offline pass table {"task|model": passes}. Does not call a provider.')
@@ -556,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             args.run, draw.load_cells(args.cells), executor, n_trials=args.n_trials,
             max_set_aside=MAX_SET_ASIDE if args.max_set_aside is None else args.max_set_aside,
             max_usd=args.max_usd, max_usd_per_cell=args.max_usd_per_cell, workers=args.workers,
-            **extra)
+            retry_infra=args.retry_infra, **extra)
     except (BaselineError, rn.RunnerError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     stopped = {name: {"stop_reason": rec.get("stop_reason"), "cell": rec.get("stop_cell") or name,

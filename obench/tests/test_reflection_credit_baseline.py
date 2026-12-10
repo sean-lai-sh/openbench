@@ -267,7 +267,7 @@ class LiveCli(unittest.TestCase):
         seen = {}
 
         def fake_run_baselines(run_dir, cell_names, executor, n_trials=rn.N_TRIALS, max_set_aside=3,
-                                max_usd=None, max_usd_per_cell=None, workers=1):
+                                max_usd=None, max_usd_per_cell=None, workers=1, **_extra):
             seen["run_dir"] = Path(run_dir)
             seen["cells"] = cell_names
             seen["executor"] = executor
