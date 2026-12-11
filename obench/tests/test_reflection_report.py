@@ -551,12 +551,20 @@ class NoHeadroomCells(unittest.TestCase):
         doc = report.assemble(run)
         text = report.render(doc)
         self.assertEqual(doc["no_headroom"], 0)
+        self.assertEqual(doc["no_candidate"], 2)
+        self.assertEqual(doc["no_candidate_cells"], [{
+            "cell": cell,
+            "candidates": 1,
+            "confirm_k": 3,
+            "slots": 2,
+            "reason": "no candidate: fewer than 3 arms beat the fresh baseline",
+        }])
         self.assertEqual(doc["confirmation_candidates"], 0)
-        self.assertEqual(doc["wilson_n"], 0)
+        self.assertEqual(doc["wilson_n"], 2)
         self.assertEqual(doc["holm_family"], 0)
         self.assertEqual(doc["table1"], [])
-        self.assertEqual(doc["cells"][0]["any_confirmed"], "no")
-        self.assertIn("Confirmed candidates: 0 confirmed out of 0, unresolved 0. ", text)
+        self.assertEqual(doc["cells"][0]["any_confirmed"], "no (no candidate)")
+        self.assertIn("Confirmed candidates: 0 confirmed out of 2, unresolved 0, no candidate 2. ", text)
         self.assertNotIn("no headroom", text)
 
     def test_cap_stop_at_30_of_30_is_not_no_headroom(self):
@@ -607,10 +615,15 @@ class NoHeadroomCells(unittest.TestCase):
             text,
         )
         self.assertNotIn("no headroom", text)
+        self.assertNotIn("no candidate", text)
         self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), _EIGHT_CELL_SHA256)
         doc = report.assemble(run)
         self.assertEqual(doc["no_headroom"], 0)
         self.assertEqual(doc["no_headroom_cells"], [])
+        self.assertEqual(doc["no_candidate"], 0)
+        self.assertEqual(doc["no_candidate_cells"], [])
+        self.assertIsNone(doc["drawn_cells"])
+        self.assertIsNone(doc["denominator_warning"])
         self.assertEqual(doc["wilson_n"], 24)
         self.assertEqual(doc["holm_family"], 24)
         (run / "credit_baseline.json").unlink()
@@ -618,7 +631,151 @@ class NoHeadroomCells(unittest.TestCase):
         self.assertNotIn("no headroom", bare)
         self.assertIn("Confirmed candidates: 0 confirmed out of 24, unresolved 0. ", bare)
         self.assertEqual(hashlib.sha256(bare.encode()).hexdigest(), _EIGHT_CELL_NO_BASELINE_SHA256)
-        self.assertEqual(report.assemble(run)["no_headroom"], 0)
+        bare_doc = report.assemble(run)
+        self.assertEqual(bare_doc["no_headroom"], 0)
+        self.assertEqual(bare_doc["no_candidate"], 0)
+
+
+def _lost_row(cell: str, index: int, *, confirm_k: int = 3) -> dict:
+    """A finished selection arm that did not beat the fresh baseline."""
+    model, task = cell.split("/", 1)
+    return {
+        "model": model, "task": task, "parent_trial_id": f"{cell}-{index}",
+        "proposal_id": f"p-{cell}-{index}", "alternative_index": index, "draw_order": 1,
+        "n_trials": 30, "candidate": False, "confirm": "top", "confirm_k": confirm_k,
+        "confirm_skipped": None, "confirmed": None,
+        "selection_baseline_passes": 10, "selection_baseline_completed": 30,
+        "selection_alt_passes": 10, "selection_alt_completed": 30,
+    }
+
+
+def _in_draw(run: Path, cells: list[str]) -> None:
+    doc = {
+        cell: {"status": "IN", "picks": [{"draw_order": 1, "slot": 0, "trial_id": f"{cell}-d"}]}
+        for cell in cells
+    }
+    (run / "credit_draw.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+_NO_CANDIDATE_REASON = "no candidate: fewer than 3 arms beat the fresh baseline"
+
+
+class NoCandidateCells(unittest.TestCase):
+    def _run(self, extra_drawn: list[str] | None = None) -> Path:
+        run = Path(tempfile.mkdtemp())
+        saturated, one, none = "opus/saturated", "opus/one", "opus/none"
+        (run / "credit_baseline.json").write_text(json.dumps({
+            saturated: _baseline_row(30),
+            one: _baseline_row(10),
+            none: _baseline_row(10),
+        }), encoding="utf-8")
+        _write_jsonl(run / "ideation_results.jsonl", [
+            _confirmation_row(one, 0),
+            _lost_row(none, 0),
+            _lost_row(none, 1),
+        ])
+        drawn = [saturated, one, none]
+        if extra_drawn:
+            drawn.extend(extra_drawn)
+        _in_draw(run, drawn)
+        return run
+
+    def test_shortfalls_fill_the_drawn_cell_plan(self):
+        """One candidate, zero candidates, and a 30/30 cell with no rows.
+
+        1 Table 1 row + 2 no-candidate slots + 3 no-candidate slots + 3
+        no-headroom slots is 9, which is confirm_k 3 times 3 drawn cells.
+        """
+        run = self._run()
+        doc = report.assemble(run)
+        text = report.render(doc)
+        by_cell = {cell["cell"]: cell for cell in doc["cells"]}
+        q = report.null_confirm_probability(30, 10 / 30)
+        self.assertEqual(doc["confirmation_candidates"], 1)
+        self.assertEqual(doc["no_headroom"], 3)
+        self.assertEqual(doc["no_candidate"], 5)
+        self.assertEqual(doc["no_candidate_cells"], [
+            {
+                "cell": "opus/none", "candidates": 0, "confirm_k": 3, "slots": 3,
+                "reason": _NO_CANDIDATE_REASON,
+            },
+            {
+                "cell": "opus/one", "candidates": 1, "confirm_k": 3, "slots": 2,
+                "reason": _NO_CANDIDATE_REASON,
+            },
+        ])
+        self.assertEqual(doc["confirmed"], 0)
+        self.assertEqual(doc["unresolved"], 0)
+        self.assertEqual(doc["wilson_n"], 9)
+        self.assertEqual(doc["wilson"], wilson_ci(0, 9))
+        self.assertEqual(doc["holm_family"], 1)
+        self.assertEqual(sorted(doc["drawn_cells"]), ["opus/none", "opus/one", "opus/saturated"])
+        self.assertIsNone(doc["denominator_warning"])
+        self.assertEqual(doc["cell_count"], 3)
+        self.assertEqual(doc["cells_with_confirmation"], 0)
+        self.assertEqual(by_cell["opus/saturated"]["any_confirmed"], "no (no headroom)")
+        self.assertEqual(by_cell["opus/one"]["any_confirmed"], "no (no candidate)")
+        self.assertEqual(by_cell["opus/none"]["any_confirmed"], "no (no candidate)")
+        self.assertEqual(by_cell["opus/one"]["number_confirmed"], 0)
+        self.assertIsNone(by_cell["opus/none"]["expected_null_count"])
+        self.assertIsNone(by_cell["opus/none"]["null_rate"])
+        self.assertIsNone(by_cell["opus/none"]["q"])
+        self.assertAlmostEqual(doc["expected_null_count"], q)
+        self.assertAlmostEqual(doc["cell_null_rate"], by_cell["opus/one"]["null_rate"])
+        self.assertIn(
+            "Confirmed candidates: 0 confirmed out of 9, unresolved 0, no headroom 3, no candidate 5. ",
+            text,
+        )
+        self.assertIn(
+            "computed over resolved confirmation rows, no-headroom slots, and no-candidate slots, n=9",
+            text,
+        )
+        self.assertIn(f"opus/saturated: {_NO_HEADROOM_REASON}", text.splitlines())
+        self.assertIn(f"opus/one: {_NO_CANDIDATE_REASON}", text.splitlines())
+        self.assertIn(f"opus/none: {_NO_CANDIDATE_REASON}", text.splitlines())
+        self.assertIn("no (no candidate)", text)
+        self.assertIn("Holm family size: 1.", text)
+        self.assertIn("Cells with >=1 confirmation: 0 out of 3.", text)
+        self.assertNotIn("Denominator check:", text)
+
+    def test_a_drawn_cell_count_mismatch_is_a_warning(self):
+        """An extra IN cell does not invent slots. The report names the gap."""
+        run = self._run(["opus/extra"])
+        doc = report.assemble(run)
+        text = report.render(doc)
+        self.assertEqual(doc["confirmation_candidates"] + doc["no_headroom"] + doc["no_candidate"], 9)
+        self.assertIn("opus/extra", doc["drawn_cells"])
+        self.assertEqual(
+            doc["denominator_warning"],
+            "Denominator check: 9 slots, confirm_k 3 times 4 drawn cells is 12.",
+        )
+        self.assertIn(doc["denominator_warning"], text.splitlines())
+        self.assertIn("0 confirmed out of 9, unresolved 0, no headroom 3, no candidate 5.", text)
+
+    def test_an_unfinished_selection_is_not_a_no_candidate_shortfall(self):
+        """An accepted proposal with no result row means the cell is still open."""
+        run = Path(tempfile.mkdtemp())
+        cell = "opus/open"
+        (run / "credit_baseline.json").write_text(json.dumps({cell: _baseline_row(10)}), encoding="utf-8")
+        row = _confirmation_row(cell, 0)
+        _write_jsonl(run / "ideation_results.jsonl", [row])
+        model, task = cell.split("/", 1)
+        _write_jsonl(run / "ideation.jsonl", [
+            {"status": "accepted", "proposal_id": row["proposal_id"], "parent_trial_id": row["parent_trial_id"],
+             "model": model, "task": task},
+            {"status": "accepted", "proposal_id": "still-open", "parent_trial_id": f"{cell}-later",
+             "model": model, "task": task},
+        ])
+        _in_draw(run, [cell])
+        doc = report.assemble(run)
+        text = report.render(doc)
+        self.assertEqual(doc["no_candidate"], 0)
+        self.assertEqual(doc["no_candidate_cells"], [])
+        self.assertEqual(doc["confirmation_candidates"], 1)
+        self.assertEqual(doc["wilson_n"], 1)
+        self.assertIn("Confirmed candidates: 0 confirmed out of 1, unresolved 0. ", text)
+        self.assertNotIn("no candidate", text)
+        self.assertIn("Denominator check: 1 slot, confirm_k 3 times 1 drawn cell is 3.", text)
 
 
 if __name__ == "__main__":
