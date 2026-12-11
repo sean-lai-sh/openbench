@@ -19,6 +19,11 @@ is given.
 The report never writes inside the run directory. Missing inputs are the
 words ``not available``. The null count is the Researcher's formula
 (REPORT.md): q = P(X > Y) for i.i.d. binomial arms, summed over Table 1.
+
+A fresh baseline with ``passes == n_trials`` and no ideation result rows is
+no headroom. Its ``confirm_k`` slots count as resolved not-confirmed in the
+headline and the Wilson denominator. They stay out of the Holm family and
+the null sums: the cell has no Fisher p and no q.
 """
 
 from __future__ import annotations
@@ -191,7 +196,11 @@ def is_confirmation_stage(row: dict) -> bool:
 
 
 def _recorded_confirm_k(rows: list[dict]) -> int:
-    """``confirm_k`` stored on the cell's result rows, else the default of 1."""
+    """First valid ``confirm_k`` on these rows, else ``DEFAULT_CONFIRM_K`` (1).
+
+    One cell's rows, or every result row when the run shares one k. An empty
+    list falls back to the default.
+    """
     for row in rows:
         k = row.get("confirm_k")
         if isinstance(k, bool) or not isinstance(k, int) or k < 1:
@@ -476,6 +485,39 @@ def _baseline_rate(baseline: dict | None, sample: dict | None) -> tuple[int | No
     return None, None
 
 
+def _no_headroom_cells(baselines: dict[str, dict], results: list[dict] | None) -> list[dict]:
+    """Cells whose fresh baseline left no room for an alternative to win.
+
+    Selection is skipped for a cell that is in ``credit_baseline.json``,
+    whose ``_baseline_rate`` is ``passes == n_trials`` with ``n_trials >= 1``
+    (30/30, not 29/30), and that has no ``ideation_results.jsonl`` row at all.
+    A cap stop returns no rate. So does a ``completed`` count that is present
+    and not equal to ``n_trials``. A missing ``completed`` still counts, which
+    is what ``_baseline_rate`` already does. Each such cell stands for the
+    run's recorded ``confirm_k`` slots (``DEFAULT_CONFIRM_K`` when the run
+    has no result rows). Those slots are resolved not-confirmed. They are
+    not Holm hypotheses and they have no q, so the caller keeps them out of
+    both of those sums.
+    """
+    result_cells = {_cell_name(row) for row in (results or []) if _cell_name(row) != NA}
+    slots = _recorded_confirm_k(results or [])
+    found = []
+    for cell in sorted(baselines):
+        if cell in result_cells:
+            continue
+        passes, n = _baseline_rate(baselines.get(cell), None)
+        if passes is None or n is None or n < 1 or passes != n:
+            continue
+        found.append({
+            "cell": cell,
+            "baseline_passes": passes,
+            "n_trials": n,
+            "slots": slots,
+            "reason": f"no headroom: fresh baseline {passes}/{n}, pilot-3 failure did not reproduce",
+        })
+    return found
+
+
 def _baseline_edge(passes: int | None, n: int | None) -> str | None:
     """Provisional edges where the binomial null is not used.
 
@@ -659,6 +701,9 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
     run_dir = Path(run_dir)
     results = rn.read_rows(run_dir / "ideation_results.jsonl") if (run_dir / "ideation_results.jsonl").is_file() else None
     baselines = _baselines(run_dir)
+    no_headroom_cells = _no_headroom_cells(baselines, results)
+    no_headroom_names = {item["cell"] for item in no_headroom_cells}
+    no_headroom = sum(item["slots"] for item in no_headroom_cells)
     orders = _draw_orders(run_dir)
     patch_counts = _accepted_patch_counts(run_dir)
     stage = _confirmation_rows(results or [])
@@ -735,6 +780,8 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
             any_confirmed = "unresolved"
         elif rows:
             any_confirmed = "no"
+        elif cell in no_headroom_names:
+            any_confirmed = "no (no headroom)"
         else:
             any_confirmed = "no" if cell in baselines or cell in sample_by_cell else NA
         patches = {item["patch_id"] for item in rows if item["patch_id"] != NA}
@@ -772,8 +819,10 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
     confirmed = sum(1 for item in table1 if item["confirmed"] == "yes")
     unresolved = sum(1 for item in table1 if item["confirmed"] == "unresolved")
     family = len(table1)
-    # Wilson denominator is resolved confirmation rows only. Unresolved is printed apart.
-    wilson_n = family - unresolved
+    # Wilson denominator is resolved confirmation rows plus no-headroom slots.
+    # Those slots are resolved not-confirmed. Unresolved rows stay out.
+    # Holm stays `family`: a skipped cell has no Fisher p.
+    wilson_n = family - unresolved + no_headroom
     skipped = None if results is None else sum(
         1 for row in results if row.get("confirm_skipped") == idn.CONFIRM_SKIPPED_NOT_TOP)
     if wilson_n:
@@ -781,6 +830,7 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
     else:
         low, high = (None, None)
     # Sum q only over Table 1 rows whose cell is not on a near-0 or near-30 baseline.
+    # No-headroom slots are not terms: they have no Table 1 row and no q.
     q_of = {cell["cell"]: cell["q"] for cell in cells}
     extreme_cells = {cell["cell"] for cell in cells if cell["extreme"]}
     estimated_rows = [item for item in table1 if q_of.get(item["cell"]) is not None]
@@ -809,6 +859,8 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
         "confirmation_candidates": family,
         "confirm_skipped_not_top": skipped,
         "unresolved": unresolved,
+        "no_headroom": no_headroom,
+        "no_headroom_cells": no_headroom_cells,
         "wilson_n": wilson_n,
         "wilson": (low, high),
         "expected_null_count": expected_null,
@@ -823,6 +875,7 @@ def assemble(run_dir: Path, pilot3_images: dict | None = None, image_record: str
         "spend": spend,
         "cap_stops": _cap_stops(baselines, results or []),
         "recorded_set_aside": None if not baselines else sum(recorded_set_aside) if len(recorded_set_aside) == len(baselines) else None,
+        # Table 1 only. No-headroom slots have no Fisher p, so they are not a family member.
         "holm_family": family,
         "pilot3_images": pilot3_images,
         "new_images": _new_image_ids(run_dir),
@@ -843,8 +896,14 @@ def render(doc: dict) -> str:
     """Markdown for an ``assemble`` document."""
     confirmed = doc["confirmed"]
     slots = doc["confirmation_candidates"]
+    no_headroom = doc["no_headroom"]
+    no_headroom_cells = doc["no_headroom_cells"]
     wilson_n = doc["wilson_n"]
-    rate = f"{confirmed} confirmed out of {slots}" if doc["results_present"] else NA
+    # Zero no-headroom slots keep the previous sentence, including a missing results file.
+    if doc["results_present"] or no_headroom:
+        rate = f"{confirmed} confirmed out of {slots + no_headroom}"
+    else:
+        rate = NA
     if doc["wilson"][0] is None:
         wilson = NA
     else:
@@ -857,6 +916,17 @@ def render(doc: dict) -> str:
     cell_line = NA if not doc["results_present"] and not cell_n else f"{cell_hit} out of {cell_n}"
     cell_null = _fmt_float(doc["cell_null_rate"])
     cell_null_count = _fmt_float(doc["cell_null_expected"])
+    headroom_clause = f", no headroom {no_headroom}" if no_headroom else ""
+    wilson_scope = (
+        "computed over resolved confirmation rows and no-headroom slots"
+        if no_headroom
+        else "computed over resolved rows only"
+    )
+    headline = (
+        f"Confirmed candidates: {rate}, unresolved {doc['unresolved']}{headroom_clause}. "
+        f"Wilson 95% CI {wilson} ({wilson_scope}, n={wilson_n}). "
+        f"Expected null count: {expected}."
+    )
     lines = [
         "# Reflection loop report",
         "",
@@ -866,10 +936,20 @@ def render(doc: dict) -> str:
         "",
         "## Headline",
         "",
-        f"Confirmed candidates: {rate}, unresolved {doc['unresolved']}. "
-        f"Wilson 95% CI {wilson} (computed over resolved rows only, n={wilson_n}). "
-        f"Expected null count: {expected}.",
+        headline,
         "",
+    ]
+    if no_headroom_cells:
+        for item in no_headroom_cells:
+            lines.append(f"{item['cell']}: {item['reason']}")
+        lines.append("")
+        lines.append(
+            "These slots are resolved not-confirmed. They are in the Wilson denominator "
+            "and in the cells-with-at-least-one denominator. They are not in the Holm family "
+            "and not in the expected-null sums: the cell has no Fisher p and no q."
+        )
+        lines.append("")
+    lines.extend([
         f"confirm_skipped: not_top: {skipped_text}",
         "",
         f"Cells with >=1 confirmation: {cell_line}. Null rate: {cell_null}. Expected null count: {cell_null_count}.",
@@ -878,7 +958,7 @@ def render(doc: dict) -> str:
         "arms are a fresh sample, independent of selection; the k candidates in a cell are "
         "treated as independent unless the cell's Table 1 rows share a patch.",
         "",
-    ]
+    ])
     lines.extend(_image_section(doc))
     lines.extend([
         "## Table 1. Confirmation-stage candidates",

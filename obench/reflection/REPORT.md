@@ -46,6 +46,9 @@ sort p ascending, multiply the i-th by `(m - i + 1)`, take the cumulative
 maximum from the smallest, and cap at 1. Ties keep input order. "Within
 cell" uses that cell's confirmation-stage p-values. "Across" uses every
 confirmation-stage p-value in the report (24 when every top-3 slot ran).
+No-headroom slots are not in that family: a skipped cell has no Fisher p,
+and the report does not invent one. Holm family size stays the Table 1 row
+count.
 
 Selection gain is selection passes minus the fresh baseline passes.
 Confirmation gain is confirmation passes minus the new confirmation-baseline
@@ -59,8 +62,54 @@ median of non-null `runtime_ratio` values on that same arm, and only then.
 ## Table 2 and the headline
 
 Wilson intervals use `obench.stats.wilson_ci` (95%) over resolved Table 1
-rows only (not `unresolved`). The headline fraction still counts every
-Table 1 slot, with the unresolved count printed beside it.
+rows (not `unresolved`), plus no-headroom slots when a cell was skipped.
+The headline fraction counts every Table 1 slot plus those slots. Unresolved
+is printed beside it. When the no-headroom slot count is zero, the headline
+omits the no-headroom clause and the per-cell lines, so the report text
+matches a run that has no such cell.
+
+### No headroom
+
+A cell counts as no headroom when all three hold:
+
+- it has a row in `credit_baseline.json`
+- `_baseline_rate` reports `passes == n_trials` with `n_trials >= 1`
+  (30/30 when N is 30, not 29/30). A cap stop returns no rate. So does a
+  `completed` count that is present and not equal to `n_trials`. A missing
+  `completed` still counts, matching `_baseline_rate`.
+- `ideation_results.jsonl` has no row for that cell
+
+Selection did not run, so there is no confirmation row. The cell's slots
+still count as resolved not-confirmed. The reason is that the pilot-3
+failure did not reproduce: the fresh baseline already passed every trial.
+Slots are the run's recorded `confirm_k`, read with `_recorded_confirm_k`
+over every result row (3 on the top-3 plan). With no result rows anywhere,
+that falls back to `DEFAULT_CONFIRM_K` (1).
+
+Each such cell is one `no_headroom_cells` entry: `cell`, `baseline_passes`,
+`n_trials`, `slots`, and `reason`. `no_headroom` is the sum of `slots`.
+The reason text is `no headroom: fresh baseline 30/30, pilot-3 failure did
+not reproduce`, with that cell's passes and N. The headline prints one line
+per cell, separate from the unresolved count. Table 2 sets `any candidate
+confirmed` to `no (no headroom)`.
+
+These slots are resolved not-confirmed. That split is deliberate:
+
+- Included in the Wilson denominator (`wilson_n`). They do not increase the
+  confirmed numerator. When the count is non-zero, the Wilson note says the
+  interval is over resolved confirmation rows and no-headroom slots.
+- Included in the cells-with->=1 denominator. The cell is a Table 2 row, and
+  `number confirmed` stays 0, so it does not increase the numerator.
+- Excluded from the Holm family. There is no Fisher p, and none is invented.
+- Excluded from the expected-null sums. There is no q. The slots are not
+  entered as q = 0, which would shrink the expected null, and a missing q
+  on this cell does not blank the sum over cells that have one. A
+  `passes == n` baseline is also inside the provisional near-30 band, so
+  the binomial estimate would not be used for that p-hat anyway.
+
+A 29/30 cell with no result rows is not in this set. It stays `no` in
+Table 2 and adds no slots. A 30/30 cell that has any ideation result row,
+including a `not_top` row only, is reported from those rows.
 
 ### Expected null count
 
@@ -78,6 +127,7 @@ P(X = Y) = sum_{k=0}^{n} C(n, k)^2 p^{2k} (1-p)^{2(n-k)}
 
 - The expected null count across the confirmation slots is the sum of
   `q(p-hat)` over Table 1 rows. Each slot uses its cell's p-hat.
+  No-headroom slots are not terms in this sum: the cell has no q.
 - A cell with `k` confirmation slots (`k` <= 3) has null probability of at
   least one confirmation `1 - (1 - q)^k`. That is the Table 2 null rate.
 - The headline prints both the mean of those cell rates and their sum (the
