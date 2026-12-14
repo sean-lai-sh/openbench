@@ -657,10 +657,15 @@ def _publish_cell(row: dict, spec: dict) -> None:
     label = folder_quarantine(Path(spec["cell_path"]))
     stamp_env_columns(row, quarantine=label or None)
     path = Path(spec["cell_path"])
-    if row.get("rerun_of") or row.get("rescored_from"):
-        publish_linked_cell(path, row, source_root=source)
+    # Stage 4 scored cells only. An A/B spec has no stage marker, so the
+    # row published below is the same object this function has always written.
+    from obench.stage4 import consider_stage4_write
+    decision = consider_stage4_write(row, spec=spec)
+    to_write = decision.row if decision is not None else row
+    if to_write.get("rerun_of") or to_write.get("rescored_from"):
+        publish_linked_cell(path, to_write, source_root=source)
         return
-    publish_text(path, json.dumps(row, sort_keys=True))
+    publish_text(path, json.dumps(to_write, sort_keys=True))
 
 
 def execute_cell(spec: dict) -> None:

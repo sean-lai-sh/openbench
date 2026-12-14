@@ -610,12 +610,14 @@ def _seal_suite_run(
     rows: list[dict[str, Any]],
     semantic_manifest_path: Path,
 ) -> SuiteRunResult:
+    # Build the results bytes first. A scored Stage 4 row that fails its
+    # guards raises here, before the results file or the run manifest exists.
+    payload = _results_jsonl(rows)
     results_dir = Path(compiled.config.results_dir or "")
     run_dir = results_dir / "suite-runs"
     results_path = run_dir / f"{compiled.manifest_sha256}.results.jsonl"
     run_manifest_path = run_dir / f"{compiled.manifest_sha256}.run.json"
     local_record_path = run_dir / f"{compiled.manifest_sha256}.local.json"
-    payload = _results_jsonl(rows)
     results_sha256 = hashlib.sha256(payload).hexdigest()
     run_manifest = {
         "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
@@ -691,17 +693,23 @@ def _seal_suite_run(
 
 
 def _results_jsonl(rows: list[dict[str, Any]]) -> bytes:
-    return "".join(
-        json.dumps(
-            {key: row.get(key) for key in ROW_FIELDS},
-            sort_keys=False,
-            separators=(",", ":"),
-            ensure_ascii=True,
-            allow_nan=False,
-        )
-        + "\n"
-        for row in rows
-    ).encode("utf-8")
+    """Canonical suite JSONL. A bad scored Stage 4 row rejects the whole suite."""
+    from obench.stage4 import Stage4RowRejected, ordered_results_row
+
+    lines = []
+    try:
+        for row in rows:
+            ordered = ordered_results_row(row, ROW_FIELDS)
+            lines.append(json.dumps(
+                ordered,
+                sort_keys=False,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            ))
+    except Stage4RowRejected as exc:
+        raise SuiteRunError(str(exc)) from exc
+    return ("".join(line + "\n" for line in lines)).encode("utf-8")
 
 
 def _write_suite_outputs(
