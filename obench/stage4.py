@@ -10,11 +10,16 @@ unset, is written as it always was. An infra row, a gate cell, or a row
 with ``scored`` false is not a scored row. A scored Stage 4 row is rejected
 unless it has a GCP ``vm_name`` and ``instance_id``, a passing load-proof,
 and ``image_digest`` / ``proxy_commit`` / ``runner_commit`` equal to the
-pins in ``data/stage4/row-pins.json``. A Mac mini host cannot write a
-scored row. The same check runs when a suite result is sealed, and a
-rejection leaves no results file and no run manifest. An unscored Stage 4
-row keeps ``stage``, ``scored``, and its gate or trace marker. Those pins
-are unset until a dated amendment fills them, so no scored row matches yet.
+pins in ``data/stage4/row-pins.json``. A scored row also needs the genome
+identity fields from the slot contract (§3.4): ``genome_hash``,
+``genome_json``, ``framework_sha``, ``harness``, ``harness_pin``, and
+``patch_hashes``. ``genome_hash`` must equal the SHA-256 of the canonical
+JSON of ``genome_json``. A Mac mini host cannot write a scored row. The
+same check runs when a suite result is sealed, and a rejection leaves no
+results file and no run manifest. An unscored Stage 4 row keeps ``stage``,
+``scored``, and its gate or trace marker. Those pins are unset until a
+dated amendment fills them, so no scored row matches yet. A write that is
+not Stage 4 is unchanged.
 
 The task split draws 4 held-out tasks with
 ``random.Random(20261103).sample(sorted(tasks), 4)`` from the nine
@@ -49,6 +54,15 @@ HELD_OUT_N = 4
 SEARCH_N = 5
 
 PIN_FIELDS = ("image_digest", "proxy_commit", "runner_commit")
+# Slot contract §3.4 identity. ``harness`` is already a legacy result column.
+GENOME_ROW_FIELDS = (
+    "genome_hash",
+    "genome_json",
+    "framework_sha",
+    "harness",
+    "harness_pin",
+    "patch_hashes",
+)
 # Written on every Stage 4 row in addition to the legacy result columns.
 # image_digest, runner_commit, failure_class, and the load-proof columns are
 # already in that legacy list. gate_cell and strace_on are not, and dropping
@@ -62,7 +76,13 @@ SCORED_ROW_FIELDS = (
     "anthropic_pin",
 )
 EXCLUSION_FIELDS = ("gate_cell", "strace_on")
-STAGE4_PERSISTED_FIELDS = SCORED_ROW_FIELDS + EXCLUSION_FIELDS
+STAGE4_PERSISTED_FIELDS = SCORED_ROW_FIELDS + EXCLUSION_FIELDS + (
+    "genome_hash",
+    "genome_json",
+    "framework_sha",
+    "harness_pin",
+    "patch_hashes",
+)
 
 _STAGE_VALUES = {"4", "stage4", "stage-4"}
 _STUDY_VALUES = {"stage4", "stage4-search"}
@@ -225,6 +245,62 @@ def _pin_reasons(row, pins) -> list[str]:
     return reasons
 
 
+def _parse_genome_json(value):
+    """Return a genome object, or None when the field cannot be read."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def canonical_genome_json(value) -> str | None:
+    """Canonical JSON of a stored genome, or None when it cannot be read."""
+    parsed = _parse_genome_json(value)
+    if parsed is None:
+        return None
+    return json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def genome_hash_of(value) -> str | None:
+    text = canonical_genome_json(value)
+    if text is None:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _genome_reasons(row) -> list[str]:
+    """Missing or mismatched genome identity on a scored Stage 4 row."""
+    reasons = []
+    for name in ("genome_hash", "genome_json", "framework_sha", "harness", "harness_pin"):
+        if name == "genome_json":
+            if _parse_genome_json(row.get(name)) is None:
+                reasons.append("missing genome_json")
+            continue
+        if not _nonempty(row.get(name)):
+            reasons.append(f"missing {name}")
+    hashes = row.get("patch_hashes")
+    if not isinstance(hashes, list) or not all(isinstance(item, str) for item in hashes):
+        reasons.append("missing patch_hashes")
+    digest = _nonempty(row.get("genome_hash"))
+    computed = genome_hash_of(row.get("genome_json"))
+    if digest and computed and digest != computed:
+        reasons.append("genome_hash does not match genome_json")
+    elif digest and computed is None and "missing genome_json" not in reasons:
+        reasons.append("genome_hash does not match genome_json")
+    parsed = _parse_genome_json(row.get("genome_json"))
+    harness = _nonempty(row.get("harness"))
+    if parsed is not None and harness and _nonempty(parsed.get("harness")) and parsed.get("harness") != harness:
+        reasons.append("harness does not match genome_json")
+    if digest and (len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest)):
+        reasons.append("genome_hash is not a sha256 hex digest")
+    return reasons
+
+
 def rejection_reasons(row, *, host=None, pins=None, environ=None, platform_name=None) -> list[str]:
     """Why a scored Stage 4 row cannot be written. Empty means it can."""
     reasons = []
@@ -237,6 +313,7 @@ def rejection_reasons(row, *, host=None, pins=None, environ=None, platform_name=
     reasons.extend(_load_proof_reasons(row))
     resolved = load_pins() if pins is None else normalize_pins(pins)
     reasons.extend(_pin_reasons(row, resolved))
+    reasons.extend(_genome_reasons(row))
     return reasons
 
 
@@ -257,10 +334,17 @@ def consider_stage4_write(row, *, spec=None, host=None, pins=None, environ=None,
         return Stage4Write(prepared, scored=False)
     prepared["scored"] = True
     for key in ("vm_name", "instance_id", *PIN_FIELDS, "anthropic_pin",
-                "loaded_anthropic", "load_proof", "load_proof_basis"):
+                "loaded_anthropic", "load_proof", "load_proof_basis",
+                "genome_hash", "framework_sha", "harness", "harness_pin"):
         text = _nonempty(prepared.get(key))
         if text:
             prepared[key] = text
+    canonical = canonical_genome_json(prepared.get("genome_json"))
+    if canonical is not None:
+        prepared["genome_json"] = canonical
+    hashes = prepared.get("patch_hashes")
+    if isinstance(hashes, list) and all(isinstance(item, str) for item in hashes):
+        prepared["patch_hashes"] = list(hashes)
     if host is None and isinstance(spec, dict):
         host = spec.get("host_class")
     if pins is None and isinstance(spec, dict) and "stage4_pins" in spec:
@@ -278,8 +362,9 @@ def ordered_results_row(row, row_fields, *, spec=None, host=None, pins=None,
     """One results object. Non-Stage-4 rows stay on ``row_fields`` alone.
 
     A Stage 4 row, scored or not, also keeps ``STAGE4_PERSISTED_FIELDS`` so
-    the exclusion decision is still visible after the line is read back.
-    A scored row that fails the guards raises ``Stage4RowRejected``.
+    the exclusion decision and the genome identity are still visible after
+    the line is read back. A scored row that fails the guards raises
+    ``Stage4RowRejected``.
     """
     decision = consider_stage4_write(
         row, spec=spec, host=host, pins=pins, environ=environ,
