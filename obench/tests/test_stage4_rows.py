@@ -15,6 +15,7 @@ from unittest import mock
 
 from obench.run import ROW_FIELDS, append_row
 from obench.stage4 import (
+    GENOME_ROW_FIELDS,
     PIN_FIELDS,
     SPLIT_JSON,
     SPLIT_SHA,
@@ -30,6 +31,7 @@ from obench.stage4 import (
     split_sha256,
     verify_task_split,
 )
+from thesis.slot_contract.genome import cell_identity_fields, defaults_genome
 from obench.suite_run import SuiteRunError, _results_jsonl, _seal_suite_run
 from thesis.ab import run_ab
 
@@ -39,6 +41,14 @@ PINS = {
     "runner_commit": "d" * 40,
 }
 _ENV_KEYS = ("OBENCH_STAGE", "OBENCH_HOST_CLASS")
+
+
+FRAMEWORK_SHA = "e" * 40
+GENOME_IDENTITY = cell_identity_fields(
+    defaults_genome("pi"),
+    framework_sha=FRAMEWORK_SHA,
+    patch_hashes=[],
+)
 
 
 def scored_row(**overrides):
@@ -56,6 +66,7 @@ def scored_row(**overrides):
         "run_id": "s4-1",
         "task": "dna-insert",
         "success": True,
+        **GENOME_IDENTITY,
     }
     row.update(overrides)
     return row
@@ -290,6 +301,9 @@ class RunnerWriteTests(EnvGuard):
         self.assertEqual(written["stage"], 4)
         self.assertIs(written["scored"], True)
         self.assertEqual(written["load_proof"], "pass")
+        for field in GENOME_ROW_FIELDS:
+            self.assertIn(field, written)
+            self.assertEqual(written[field], GENOME_IDENTITY[field])
 
     def test_append_allows_a_stage4_infra_row_from_a_mac_mini(self):
         row = {"stage": 4, "failure_class": "infra", "run_id": "infra-1"}
@@ -369,6 +383,8 @@ class RunnerWriteTests(EnvGuard):
         self.assertEqual(written["proxy_commit"], PINS["proxy_commit"])
         self.assertEqual(written["stage"], 4)
         self.assertIs(written["scored"], True)
+        for field in GENOME_ROW_FIELDS:
+            self.assertEqual(written[field], GENOME_IDENTITY[field])
 
     def test_ab_publish_allows_a_stage4_infra_cell_from_a_mac_mini(self):
         with tempfile.TemporaryDirectory() as tmp:

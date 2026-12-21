@@ -300,6 +300,11 @@ def classify_candidate(candidate: dict) -> CandidateVerdict:
     A passing smoke cell is evidence, not a scored observation. It stays
     on ``smoke_cells`` with ``pooled`` false. Only ``role == "eval"``
     cells enter ``scored_cells``. Smoke cost is still part of ``spend``.
+
+    Smoke is fail-closed (slot contract §3.5): a failed smoke assertion
+    invalidates the candidate, discards the later evaluation batch, and
+    gets no retry under a different config. This gate classifies the
+    cells it is given; it does not re-run smoke or swap the genome.
     """
     if not isinstance(candidate, dict):
         raise ValidityError("candidate must be an object")
@@ -351,9 +356,11 @@ def classify_candidate(candidate: dict) -> CandidateVerdict:
             poolable=False,
             score=None,
         )
-    # Smoke is a fixed check, not an evaluation observation. It stays out of
-    # the scored pool and out of the eval infra pool. Its cost is already
-    # in ``spend``.
+    # Smoke is a fixed check, not an evaluation observation. Passing smoke
+    # cells stay on ``smoke_cells``, unpooled, and out of the eval infra
+    # pool. Their cost is already in ``spend``. A smoke failure never
+    # reaches this branch: it is ``smoke_fail``, fail-closed, with no
+    # retry under a different config (slot contract §3.5).
     smoke_cells = tuple(
         {**verdict.kept(), "pooled": False, "scored_as_loss": False}
         for verdict in verdicts

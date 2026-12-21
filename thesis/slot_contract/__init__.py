@@ -17,12 +17,22 @@ from thesis.slot_contract.apply import (
     ZCodeApplier,
     applier_for,
 )
+from thesis.slot_contract.genome import (
+    GENOME_SCHEMA,
+    canonicalize_genome,
+    cell_identity_fields,
+    defaults_genome,
+    genome_hash,
+    genome_json,
+    harness_independent_hash,
+)
 from thesis.slot_contract.registry import Registry, load_registry
 from thesis.slot_contract.validate import GenomeRejected, validate_genome
 
 __all__ = [
     "ApplyPlan",
     "CodexApplier",
+    "GENOME_SCHEMA",
     "GenomeRejected",
     "HermesApplier",
     "OpenCodeApplier",
@@ -30,6 +40,12 @@ __all__ = [
     "Registry",
     "ZCodeApplier",
     "applier_for",
+    "canonicalize_genome",
+    "cell_identity_fields",
+    "defaults_genome",
+    "genome_hash",
+    "genome_json",
+    "harness_independent_hash",
     "load_registry",
     "validate_genome",
 ]

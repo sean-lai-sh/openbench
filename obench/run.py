@@ -1636,10 +1636,11 @@ def append_row(results_path, row, *, reject_duplicate=False, stage4_pins=None,
     observe a missing cell and append it after running concurrently.
 
     A scored Stage 4 row is rejected before the write when it lacks a GCP
-    vm name and instance id, load-proof, or the stage pins, and a Mac mini
-    host cannot write one. An unscored Stage 4 row keeps ``stage``,
-    ``scored``, and the gate/trace markers that made it unscored. Any other
-    row keeps the ``ROW_FIELDS`` line it has always had.
+    vm name and instance id, load-proof, the stage pins, or a genome
+    identity field, and a Mac mini host cannot write one. An unscored
+    Stage 4 row keeps ``stage``, ``scored``, and the gate/trace markers
+    that made it unscored. Any other row keeps the ``ROW_FIELDS`` line it
+    has always had.
     """
     from obench.stage4 import ordered_results_row
     ordered = ordered_results_row(

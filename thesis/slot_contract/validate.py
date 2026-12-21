@@ -68,8 +68,17 @@ def validate_genome(genome, registry: Registry) -> ValidGenome:
     rejections = []
     if not isinstance(genome, dict):
         raise GenomeRejected([Rejection("invalid_genome", None, "genome must be a mapping")])
-    for key in sorted(set(genome) - {"harness", "slots"}):
+    # Sibling sections keep model/env/run settings out of harness slots.
+    # PR1 genomes with only harness and slots remain valid.
+    allowed = {"harness", "slots", "schema", "model", "environment", "run"}
+    for key in sorted(set(genome) - allowed):
         rejections.append(Rejection("unknown_field", None, key))
+    schema = genome.get("schema")
+    if schema is not None and schema != "openbench.stage4.genome/v1":
+        rejections.append(Rejection("invalid_genome", None, f"schema {schema!r}"))
+    for section in ("model", "environment", "run"):
+        if section in genome and genome.get(section) is not None and not isinstance(genome.get(section), dict):
+            rejections.append(Rejection("invalid_genome", None, f"{section} must be a mapping"))
     harness_id = genome.get("harness")
     info = registry.harness(harness_id) if isinstance(harness_id, str) else None
     if info is None:
@@ -80,6 +89,13 @@ def validate_genome(genome, registry: Registry) -> ValidGenome:
     if not isinstance(slots, dict):
         rejections.append(Rejection("invalid_genome", None, "slots must be a mapping"))
         raise GenomeRejected(rejections)
+    for slot_id, variant_id in slots.items():
+        if isinstance(variant_id, dict):
+            rejections.append(Rejection(
+                "invalid_genome",
+                str(slot_id),
+                "slot values are variant ids; model or env settings cannot hide in a harness slot",
+            ))
 
     resolved = []
     for slot_id, variant_id in slots.items():
